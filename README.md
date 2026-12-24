@@ -46,6 +46,26 @@
   граф под новую форму, поэтому постоянная форма входа заметно быстрее).
 - Лог GUI: `%LOCALAPPDATA%\ImageEnhancer\ImageEnhancer.log`.
 
+## Примеры
+
+Апскейл страницы манги: 764×1200 → 3056×4800, профиль «Фото» (Real-ESRGAN x4plus, ~6 с на RTX 4070).
+Исходник и все результаты лежат в [`examples/manga-upscale/`](examples/manga-upscale/).
+
+| Оригинал (764×1200) | Результат ×4, профиль «Фото» (3056×4800) |
+|---|---|
+| ![Оригинал](examples/manga-upscale/original.jpg) | ![Результат ×4](examples/manga-upscale/x4_photo_x4plus.jpg) |
+
+Сравнение фрагментов (слева направо: оригинал, увеличенный nearest/Lanczos; «Графика» anime_6B; «Фото» x4plus).
+Видно, что anime_6B делает линии чуть чище, но «съедает» растровые точки скринтона, а x4plus сохраняет тон:
+
+![Сравнение: текст](examples/manga-upscale/compare_text.png)
+
+![Сравнение: тон и штриховка](examples/manga-upscale/compare_tone.png)
+
+Варианты результата: [`x4_photo_x4plus.jpg`](examples/manga-upscale/x4_photo_x4plus.jpg) (рекомендуется для манги
+со скринтоном), [`x4_graphics_anime6b.jpg`](examples/manga-upscale/x4_graphics_anime6b.jpg),
+[`x2_graphics_anime6b.jpg`](examples/manga-upscale/x2_graphics_anime6b.jpg) (1528×2400).
+
 ## Требования
 
 - Windows 10 1903+ / Windows 11, x64.
