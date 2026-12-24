@@ -64,6 +64,14 @@ cargo build --release
 `build.rs` сам копирует рядом с ними `onnxruntime.dll`, `onnxruntime_providers_shared.dll`,
 `DirectML.dll` из папки `runtime/` и встраивает иконку/метаданные exe.
 
+Упаковка готового дистрибутива (zip с exe, CLI, DLL и README):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+```
+
+Результат — `dist\ImageEnhancer-v0.1.0-win64.zip` (≈26 МБ).
+
 - `runtime/onnxruntime.dll` — официальная DirectML-сборка ONNX Runtime 1.24.4 (NuGet
   `Microsoft.ML.OnnxRuntime.DirectML`), загружается динамически (`ort` features `load-dynamic`,
   `api-24`, `directml`). Причина: статическая сборка `ort` требует нового MSVC STL.
