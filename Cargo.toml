@@ -1,0 +1,41 @@
+[package]
+name = "image_enhancer"
+version = "0.1.0"
+edition = "2024"
+description = "Local AI photo/video upscaler (Real-ESRGAN ONNX + ffmpeg) with GUI and CLI"
+license = "MIT"
+
+[lib]
+name = "image_enhancer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ImageEnhancer"
+path = "src/main.rs"
+
+[[bin]]
+name = "ImageEnhancerCLI"
+path = "src/bin/cli.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "default_fonts"] }
+env_logger = "0.11.13"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff", "gif"] }
+img-parts = "0.4.2"
+log = "0.4.35"
+opener = "0.9.0"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "load-dynamic", "directml", "api-24"] }
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.24"
+toml = "1.2.3"
+ureq = "3.6.0"
+walkdir = "3.1.1"
+
+[build-dependencies]
+winresource = "0.1"

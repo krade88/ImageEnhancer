@@ -1,0 +1,34 @@
+[
+  {
+    "name": "realesrgan_x2plus",
+    "file": "realesrgan_x2plus.onnx",
+    "scale": 2,
+    "sha256": "1e81e71da5289193e8ee3df7d762868bd665f2624b2453ff52fea8d1a7d281ae",
+    "size": 67075989,
+    "kind": "photo"
+  },
+  {
+    "name": "realesrgan_x4plus",
+    "file": "realesrgan_x4plus.onnx",
+    "scale": 4,
+    "sha256": "863cc55ef1f43a851418253eb475318634993fbe8c2c3aadec3737d727296e68",
+    "size": 67051634,
+    "kind": "photo"
+  },
+  {
+    "name": "realesrgan_x4plus_anime_6b",
+    "file": "realesrgan_x4plus_anime_6b.onnx",
+    "scale": 4,
+    "sha256": "487c28b6933127b764af85615cdef5b62b6ac8e693cfaa58007875639538e50b",
+    "size": 17939959,
+    "kind": "photo"
+  },
+  {
+    "name": "realesr-animevideov3-x4",
+    "file": "realesr-animevideov3-x4.onnx",
+    "scale": 4,
+    "sha256": "7486bff51bfe9e4f0eec58a578e0835759fa9eabe0bc54a7932c7a2264e5a7d0",
+    "size": 2492892,
+    "kind": "anime_video"
+  }
+]

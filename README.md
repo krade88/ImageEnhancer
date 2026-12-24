@@ -1,0 +1,173 @@
+# ImageEnhancer
+
+Локальное приложение для улучшения качества **фотографий** и **видео** (сериалы, старое аниме)
+на видеокарте через DirectML (ONNX Runtime) с откатом на CPU. Всё считается на вашем ПК:
+исходники никуда не загружаются.
+
+- **GUI**: `ImageEnhancer.exe` — окно с drag-and-drop (фото, папки, серии), рендерер wgpu (DX12).
+- **CLI**: `ImageEnhancerCLI.exe` — пакетная обработка, диагностика, загрузка моделей.
+
+## Возможности
+
+### Фото
+| Профиль | Что делает | Модель |
+|---|---|---|
+| Фото (реалистичные снимки) | Апскейл ×2 / ×4, восстановление размытых и старых сканов | Real-ESRGAN x2plus / x4plus |
+| Графика, текст, скриншоты | Чистые линии и читаемый текст, апскейл ×2 / ×4 | Real-ESRGAN x4plus anime_6B (×4; для ×2 — уменьшение Lanczos) |
+
+- Форматы: JPEG, PNG, WebP (lossless на выходе), BMP, TIFF. Формат исходника сохраняется;
+  для JPEG переносятся EXIF и ICC-профиль.
+- Пакетная обработка папок с сохранением структуры.
+- Защита от переполнения памяти: результат больше 260 Мп отклоняется с подсказкой выбрать ×2.
+
+### Видео
+| Профиль | Обработка | Модель |
+|---|---|---|
+| Старое аниме (480p, DVD/рипы) | Определение телесина/интерлейса (`idet`), IVTC (`fieldmatch+decimate`) или `bwdif`, мягкий `hqdn3d`, апскейл ×2 | Real-ESRGAN animevideov3 (веса ×4 → Lanczos ×2) |
+| Аниме HD (720–1080p) | При необходимости деинтерлейс, апскейл ×2 | Real-ESRGAN animevideov3 (веса ×4 → Lanczos ×2) |
+| Сериал (live-action, 720–1080p) | При необходимости деинтерлейс, апскейл ×2 | Real-ESRGAN x2plus (×2) |
+
+- Кадры идут по пайпу ffmpeg → ONNX Runtime → ffmpeg, без выгрузки секвенций на диск.
+- Кодирование: `libx265` 10-bit (yuv420p10le, BT.709); качество: «Быстро» (fast, CRF 20),
+  «Баланс» (medium, CRF 19), «Максимум» (slow, CRF 18).
+- Звук, субтитры, вложения (шрифты) и метаданные исходника копируются в итоговый **MKV**
+  (`mov_text`-субтитры конвертируются в SRT).
+- Сегментная обработка (~10 с на сегмент) с докачкой: после прерывания готовые сегменты
+  переиспользуются. Служебные файлы — в `%LOCALAPPDATA%\ImageEnhancer\work`, после успеха удаляются.
+- Пауза/отмена в GUI, прогресс по кадрам/сегментам.
+
+### Общее
+- Результаты: подпапка `enhanced/` рядом с исходником; для папки — `enhanced/` с сохранением
+  относительных путей. Оригиналы не изменяются.
+- Существующие результаты по умолчанию пропускаются (есть флаг/чекбокс перезаписи).
+- Модели скачиваются один раз при первом запуске (GitHub Releases, тег `models-v1`) с проверкой
+  SHA-256 в `%LOCALAPPDATA%\ImageEnhancer\models`.
+- Тайловый апскейл с перекрытием 16 px и фиксированным размером тайла (DirectML перекомпилирует
+  граф под новую форму, поэтому постоянная форма входа заметно быстрее).
+- Лог GUI: `%LOCALAPPDATA%\ImageEnhancer\ImageEnhancer.log`.
+
+## Требования
+
+- Windows 10 1903+ / Windows 11, x64.
+- GPU с DirectX 12 (проверено на RTX 4070). CUDA-тулкит не нужен: используется DirectML.
+- `ffmpeg` и `ffprobe` в `PATH` (проверено на ffmpeg 9.0.1 full build; нужна сборка с `libx265`
+  и 10-bit).
+- Для сборки: Rust stable (MSVC) + Visual Studio Build Tools (C++). Проверено на rustc 1.100.1.
+
+## Сборка
+
+```powershell
+cargo build --release
+```
+
+Бинарники: `target\release\ImageEnhancer.exe`, `target\release\ImageEnhancerCLI.exe`.
+`build.rs` сам копирует рядом с ними `onnxruntime.dll`, `onnxruntime_providers_shared.dll`,
+`DirectML.dll` из папки `runtime/` и встраивает иконку/метаданные exe.
+
+- `runtime/onnxruntime.dll` — официальная DirectML-сборка ONNX Runtime 1.24.4 (NuGet
+  `Microsoft.ML.OnnxRuntime.DirectML`), загружается динамически (`ort` features `load-dynamic`,
+  `api-24`, `directml`). Причина: статическая сборка `ort` требует нового MSVC STL.
+- `runtime/DirectML.dll` — DirectML 1.15.4 (NuGet `Microsoft.AI.DirectML`); системная
+  `DirectML.dll` в Windows 10 22H2 слишком старая и даёт `DXGI_ERROR_UNSUPPORTED`.
+
+## Использование
+
+### GUI
+Запустите `ImageEnhancer.exe`, перетащите фото/папки/видео в окно (или «Добавить файлы…» /
+«Добавить папку…»), выберите профили и нажмите «Старт».
+
+### CLI
+```powershell
+# Папка со старым аниме (профиль видео по умолчанию — «Старое аниме»)
+ImageEnhancerCLI.exe enhance "D:\Anime\Season1"
+
+# Фото: апскейл ×4 реалистичной моделью
+ImageEnhancerCLI.exe enhance "D:\Photos" --photo-profile photo --photo-scale 4
+
+# Скриншоты/графика: ×2 через anime_6B с уменьшением
+ImageEnhancerCLI.exe enhance "D:\Shots" --photo-profile graphics --photo-scale 2
+
+# Live-action сериал, максимальное качество
+ImageEnhancerCLI.exe enhance "D:\Show\S01E01.mkv" --video-profile live-action --video-quality max
+
+# Только посмотреть список задач
+ImageEnhancerCLI.exe enhance "D:\Anime\Season1" --dry-run
+
+# Диагностика (ffmpeg, модели, DirectML) и загрузка моделей
+ImageEnhancerCLI.exe doctor
+ImageEnhancerCLI.exe models
+```
+
+Настройки GUI/CLI хранятся в `%LOCALAPPDATA%\ImageEnhancer\settings.toml`; CLI-флаги
+переопределяют их на один запуск.
+
+## Производительность (RTX 4070, DirectML, тайл 320)
+
+| Сценарий | Время |
+|---|---|
+| Фото 960×540 → 1920×1080 (x2plus) | ~1.7 с (включая загрузку модели) |
+| Фото 1920×1080 → 3840×2160 (x2plus) | ~3.3 с |
+| Фото 960×540 → 3840×2160 (x4plus) | ~3.4 с |
+| Фото 640×480 → 1280×960 (x2plus) | ~1 с |
+| Видео 320×240, 288 кадров → ×2 (animevideov3) | ~19 с (включая ffmpeg и загрузку) |
+
+Оценка для серий (DirectML, одна 4070): 480p-аниме — порядка 60–80 мс на кадр
+(≈1.5–2 часа на 24-минутный эпизод); 1080p-аниме — ~0.7–1 с на кадр; live-action 1080p→4K
+(x2plus) — ~2 с на кадр (много часов на эпизод). Для живого кино в 4K разумнее запускать на ночь;
+ускорение возможно за счёт CUDA/TensorRT-бэкенда в будущих версиях.
+
+## Модели
+
+| Файл | Масштаб | Назначение |
+|---|---|---|
+| `realesrgan_x2plus.onnx` | ×2 | фото, live-action видео |
+| `realesrgan_x4plus.onnx` | ×4 | фото |
+| `realesrgan_x4plus_anime_6b.onnx` | ×4 | графика/текст/иллюстрации |
+| `realesr-animevideov3-x4.onnx` | ×4 → выход ×2 | аниме-видео (официальные веса только ×4) |
+
+Веса: [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause); архитектуры
+RRDBNet/SRVGGNetCompact — basicsr (Apache-2.0). Экспорт в ONNX: `scripts/export_onnx.py`
+(самодостаточный, с авто-скачиванием и проверкой весов). Манифест с размерами и SHA-256 вшит в
+бинарник из `models/manifest.json`; файлы раздаются через GitHub Releases (тег `models-v1`).
+
+## Тесты
+
+```powershell
+cargo test --lib --release
+```
+
+9 unit-тестов: разбор fps/idet, экранирование путей concat, выбор фильтров по профилю,
+сбор задач из файлов/папок, пропуск готовых файлов, флаги отмены/паузы.
+
+## Структура проекта
+
+```
+src/config.rs      настройки, пути, манифест моделей
+src/models.rs      скачивание/проверка моделей (SHA-256)
+src/inference.rs   ONNX Runtime (DirectML/CPU), тайловый апскейл, кэш моделей
+src/photo.rs       фото-пайплайн (форматы, EXIF/ICC, апскейл)
+src/video.rs       ffprobe/idet, фильтры IVTC/деинтерлейс/denoise, сегменты, x265, мукс MKV
+src/pipeline.rs    очередь задач, раннер, события для GUI/CLI
+src/gui.rs         egui/eframe-интерфейс
+src/main.rs        GUI-точка входа (windows_subsystem)
+src/bin/cli.rs     ImageEnhancerCLI
+build.rs           копирование runtime-DLL, иконка/метаданные exe
+runtime/           onnxruntime.dll (DirectML), DirectML.dll, лицензия ONNX Runtime
+models/            manifest.json, README.txt (веса .onnx — в Releases, не в git)
+scripts/           export_onnx.py, make_icon.py
+```
+
+## Известные ограничения
+
+- Восстановление лиц (GFPGAN/CodeFormer) в интерфейсе отключено (чекбокс-заглушка): нужна
+  детекция и выравнивание лиц; ONNX-модель GFPGAN 1.4 найдена и проверена, но не интегрирована.
+- Видео-апскейл на DirectML медленный для 1080p→4K (см. «Производительность»).
+- Для фото переносятся метаданные только JPEG (EXIF/ICC); PNG/WebP сохраняются без метаданных.
+- WebP на выходе всегда lossless (в `image` 0.25 нет lossy-энкодера).
+- Переменная `IE_FFMPEG`/`IE_FFPROBE` позволяет указать путь к ffmpeg/ffprobe; `IE_ORT_DLL` — к
+  onnxruntime.dll.
+
+## Лицензия
+
+MIT (код). ONNX Runtime — MIT (см. `runtime/ONNXRUNTIME_LICENSE.txt`), DirectML — по лицензии
+Microsoft; веса моделей — согласно их лицензиям (Real-ESRGAN BSD-3-Clause).

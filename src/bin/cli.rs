@@ -1,0 +1,345 @@
+//! Консольный интерфейс ImageEnhancer: обработка файлов/папок, диагностика, загрузка моделей.
+
+use clap::{Parser, Subcommand};
+use image_enhancer::config::{PhotoProfile, Settings, VideoProfile, VideoQuality};
+use image_enhancer::models;
+use image_enhancer::pipeline::{collect_tasks, run_tasks, EngineEvent, RunControl, TaskKind};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Instant;
+
+#[derive(Parser)]
+#[command(
+    name = "ImageEnhancerCLI",
+    version,
+    about = "Локальное улучшение фото и видео (Real-ESRGAN через ONNX Runtime, DirectML/CPU, ffmpeg)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Обработать файлы и/или папки (результаты — в enhanced/ рядом с исходниками)
+    Enhance {
+        /// Файлы и/или папки для обработки
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Профиль для фото
+        #[arg(long, value_enum)]
+        photo_profile: Option<PhotoProfile>,
+        /// Масштаб фото: 2 или 4
+        #[arg(long)]
+        photo_scale: Option<u32>,
+        /// Профиль для видео
+        #[arg(long, value_enum)]
+        video_profile: Option<VideoProfile>,
+        /// Качество видео
+        #[arg(long, value_enum)]
+        video_quality: Option<VideoQuality>,
+        /// Размер тайла апскейлера (входные пиксели, по умолчанию 320)
+        #[arg(long)]
+        tile: Option<u32>,
+        /// Перезаписывать существующие результаты
+        #[arg(long)]
+        overwrite: bool,
+        /// Принудительно считать на CPU (без GPU)
+        #[arg(long)]
+        cpu: bool,
+        /// Только показать список задач, ничего не обрабатывать
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Проверить окружение: ffmpeg/ffprobe, модели, GPU (DirectML)
+    Doctor,
+    /// Скачать и проверить все модели из манифеста
+    Models,
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let cli = Cli::parse();
+    let code = match cli.cmd {
+        Cmd::Enhance {
+            paths,
+            photo_profile,
+            photo_scale,
+            video_profile,
+            video_quality,
+            tile,
+            overwrite,
+            cpu,
+            dry_run,
+        } => cmd_enhance(
+            paths,
+            photo_profile,
+            photo_scale,
+            video_profile,
+            video_quality,
+            tile,
+            overwrite,
+            cpu,
+            dry_run,
+        ),
+        Cmd::Doctor => cmd_doctor(),
+        Cmd::Models => cmd_models(),
+    };
+    std::process::exit(code);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_enhance(
+    paths: Vec<PathBuf>,
+    photo_profile: Option<PhotoProfile>,
+    photo_scale: Option<u32>,
+    video_profile: Option<VideoProfile>,
+    video_quality: Option<VideoQuality>,
+    tile: Option<u32>,
+    overwrite: bool,
+    cpu: bool,
+    dry_run: bool,
+) -> i32 {
+    let mut settings = Settings::load();
+    if let Some(v) = photo_profile {
+        settings.photo_profile = v;
+    }
+    if let Some(v) = photo_scale {
+        if v != 2 && v != 4 {
+            eprintln!("--photo-scale должен быть 2 или 4");
+            return 2;
+        }
+        settings.photo_scale = v;
+    }
+    if let Some(v) = video_profile {
+        settings.video_profile = v;
+    }
+    if let Some(v) = video_quality {
+        settings.video_quality = v;
+    }
+    if let Some(v) = tile {
+        settings.tile = v.clamp(64, 1024);
+    }
+    if overwrite {
+        settings.overwrite = true;
+    }
+    if cpu {
+        settings.force_cpu = true;
+    }
+
+    let tasks = collect_tasks(&paths);
+    if tasks.is_empty() {
+        eprintln!("Не найдено подходящих файлов (фото: jpg/png/webp/bmp/tif, видео: mp4/mkv/avi/mov/...).");
+        return 2;
+    }
+
+    println!("Задач в очереди: {}", tasks.len());
+    for (i, t) in tasks.iter().enumerate() {
+        println!(
+            "  {:>3}. [{}] {} -> {}",
+            i + 1,
+            t.kind.label(),
+            t.input.display(),
+            t.out_file.display()
+        );
+    }
+    if dry_run {
+        return 0;
+    }
+
+    let ctrl = RunControl::new();
+    let started = Instant::now();
+    let last_bucket: std::cell::RefCell<HashMap<usize, i32>> =
+        std::cell::RefCell::new(HashMap::new());
+    let last_dl_mb: std::cell::RefCell<HashMap<usize, u64>> =
+        std::cell::RefCell::new(HashMap::new());
+
+    let summary = run_tasks(&tasks, &settings, &ctrl, &|ev| match ev {
+        EngineEvent::TaskStarted { idx, .. } => {
+            println!("\n[{}] {}", idx + 1, tasks[idx].input.display());
+        }
+        EngineEvent::Download {
+            idx,
+            file,
+            downloaded,
+            total,
+        } => {
+            let mb = downloaded / 1_048_576;
+            let mut map = last_dl_mb.borrow_mut();
+            let prev = *map.get(&idx).unwrap_or(&u64::MAX);
+            if prev == u64::MAX || mb >= prev + 8 {
+                map.insert(idx, mb);
+                match total {
+                    Some(t) if t > 0 => println!(
+                        "  загрузка модели {file}: {} из {} МБ",
+                        mb,
+                        t / 1_048_576
+                    ),
+                    _ => println!("  загрузка модели {file}: {mb} МБ"),
+                }
+            }
+        }
+        EngineEvent::TaskProgress {
+            idx,
+            fraction,
+            detail,
+        } => {
+            let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let bucket = pct / 10;
+            let mut map = last_bucket.borrow_mut();
+            let prev = *map.get(&idx).unwrap_or(&-1);
+            if bucket > prev {
+                map.insert(idx, bucket);
+                println!("  {pct:>3}% — {detail}");
+            }
+        }
+        EngineEvent::TaskDone {
+            idx: _,
+            skipped,
+            message,
+            out_file,
+        } => {
+            let out = out_file
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            if skipped {
+                println!("  пропущено: {message} ({out})");
+            } else {
+                println!("  готово: {message}");
+                println!("  файл: {out}");
+            }
+        }
+        EngineEvent::TaskFailed { idx, error } => {
+            eprintln!("  ошибка [{}]: {error}", tasks[idx].input.display());
+        }
+        EngineEvent::Finished { .. } => {}
+    });
+
+    let elapsed = started.elapsed();
+    println!(
+        "\nИтог: готово {}, пропущено {}, ошибок {}{} • время {}",
+        summary.done,
+        summary.skipped,
+        summary.failed,
+        if summary.cancelled { ", отменено" } else { "" },
+        format_duration(elapsed)
+    );
+    if summary.failed > 0 || summary.cancelled {
+        1
+    } else {
+        0
+    }
+}
+
+fn format_duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{} ч {} мин", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{} мин {} с", s / 60, s % 60)
+    } else {
+        format!("{s} с")
+    }
+}
+
+fn cmd_doctor() -> i32 {
+    println!("ImageEnhancer — диагностика\n");
+    println!("ОС: {}", std::env::consts::OS);
+    println!("Кэш: {}", image_enhancer::config::cache_dir().display());
+    println!("Модели: {}", image_enhancer::config::models_dir().display());
+    println!();
+    println!("ffmpeg:");
+    match Command::new(image_enhancer::video::ffmpeg_bin())
+        .arg("-version")
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            println!("  {}", text.lines().next().unwrap_or("?"));
+        }
+        Ok(o) => println!("  ошибка: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => println!("  НЕ НАЙДЕН: {e} (установите ffmpeg и добавьте в PATH)"),
+    }
+    println!("ffprobe:");
+    match Command::new(image_enhancer::video::ffprobe_bin())
+        .arg("-version")
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            println!("  {}", text.lines().next().unwrap_or("?"));
+        }
+        Ok(o) => println!("  ошибка: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => println!("  НЕ НАЙДЕН: {e}"),
+    }
+
+    println!("\nМодели (манифест):");
+    for e in image_enhancer::config::manifest() {
+        let present = models::is_model_ready(&e.file);
+        println!(
+            "  [{}] {} — ×{}, {:.1} МБ, {}{}",
+            if present { "есть" } else { "нет " },
+            e.file,
+            e.scale,
+            e.size as f64 / 1_048_576.0,
+            e.kind,
+            if e.sha256.is_empty() {
+                " (манифест не заполнен!)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    // Проверка GPU: пробуем загрузить первую доступную модель с DirectML.
+    let ready = image_enhancer::config::manifest()
+        .iter()
+        .find(|e| models::is_model_ready(&e.file));
+    match ready {
+        Some(e) => {
+            println!("\nПроверка инференса (модель {}):", e.file);
+            match image_enhancer::inference::Upscaler::load(&e.file, e.scale, 320, true) {
+                Ok(up) => {
+                    println!("  устройство: {}", up.device.label());
+                    if up.device == image_enhancer::inference::Device::Cpu {
+                        println!("  GPU (DirectML) недоступен — работа пойдёт на CPU (медленно)");
+                    }
+                }
+                Err(err) => println!("  ошибка загрузки модели: {err:#}"),
+            }
+        }
+        None => {
+            println!(
+                "\nМодели ещё не скачаны. Запустите `ImageEnhancerCLI models` или начните обработку — они докачаются автоматически."
+            );
+        }
+    }
+    let _ = TaskKind::Photo;
+    0
+}
+
+fn cmd_models() -> i32 {
+    let mut last_print: HashMap<String, u64> = HashMap::new();
+    let res = models::ensure_all_models(&mut |file, done, total| {
+        let pct = total
+            .filter(|t| *t > 0)
+            .map(|t| (done as f64 * 100.0 / t as f64).round() as u64)
+            .unwrap_or(0);
+        let prev = *last_print.get(file).unwrap_or(&101);
+        if pct / 10 != prev / 10 && pct <= 100 {
+            last_print.insert(file.to_string(), pct);
+            println!("  {file}: {pct}% ({} МБ)", done / 1_048_576);
+        }
+    });
+    match res {
+        Ok(()) => {
+            println!("Все модели на месте и проверены (sha256).");
+            0
+        }
+        Err(e) => {
+            eprintln!("Ошибка загрузки моделей: {e:#}");
+            1
+        }
+    }
+}
