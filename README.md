@@ -90,6 +90,9 @@ the-database и Lolle2000la); подробности в [`models/README.txt`](mo
 Страница 836×1200 → **3344×4800** (×4, RTX 4070). Исходник, результаты, референс и подробные
 подписи — в [`examples/manga2-upscale/`](examples/manga2-upscale/README.md).
 
+Лучший прогон сохранён как [`examples/manga2-upscale/прогон.jpg`](examples/manga2-upscale/прогон.jpg)
+(профиль «Манга» ×4, 3344×4800, 4.8 с).
+
 Ориентир — [`reference.jpg`](examples/manga2-upscale/reference.jpg) (1093×1568): та же страница
 из источника лучшего качества с настоящим скринтоном. В исходном JPEG 836×1200 растр был «смыт»
 сжатием; по SSIM к референсу **MangaJaNai даёт 0.91–0.93**, тогда как оригинал и anime_6B/x4plus —
