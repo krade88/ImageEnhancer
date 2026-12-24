@@ -14,6 +14,7 @@
 |---|---|---|
 | Фото (реалистичные снимки) | Апскейл ×2 / ×4, восстановление размытых и старых сканов | Real-ESRGAN x2plus / x4plus |
 | Графика, текст, скриншоты | Чистые линии и читаемый текст, апскейл ×2 / ×4 | Real-ESRGAN x4plus anime_6B (×4; для ×2 — уменьшение Lanczos) |
+| Манга (ч/б, скринтон) | Чистые линии, читаемая фуригана и **восстановление скринтона**; страница переводится в ч/б. ×4 (для ×2 — уменьшение Lanczos) | MangaJaNai 4x, модель подбирается по высоте страницы (1200…2048 px) и качается лениво |
 
 - Форматы: JPEG, PNG, WebP (lossless на выходе), BMP, TIFF. Формат исходника сохраняется;
   для JPEG переносятся EXIF и ICC-профиль.
@@ -48,23 +49,36 @@
 
 ## Примеры
 
-Апскейл страницы манги: 764×1200 → 3056×4800, профиль «Фото» (Real-ESRGAN x4plus, ~6 с на RTX 4070).
-Исходник и все результаты лежат в [`examples/manga-upscale/`](examples/manga-upscale/).
+Апскейл страницы манги: 764×1200 → 3056×4800. Исходник и все результаты лежат в
+[`examples/manga-upscale/`](examples/manga-upscale/).
 
-| Оригинал (764×1200) | Результат ×4, профиль «Фото» (3056×4800) |
+**Профиль «Манга (ч/б, скринтон)» — MangaJaNai 4x-1200p (≈4.5 с на RTX 4070, fp16/DirectML):**
+линии и фуригана чистые, а растровые точки скринтона восстановлены в регулярный рисунок.
+
+| Оригинал (764×1200) | Результат ×4, профиль «Манга» — MangaJaNai (3056×4800) |
 |---|---|
-| ![Оригинал](examples/manga-upscale/original.jpg) | ![Результат ×4](examples/manga-upscale/x4_photo_x4plus.jpg) |
+| ![Оригинал](examples/manga-upscale/original.jpg) | ![Результат ×4, MangaJaNai](examples/manga-upscale/x4_manga_mangajanai.jpg) |
 
-Сравнение фрагментов (слева направо: оригинал, увеличенный nearest/Lanczos; «Графика» anime_6B; «Фото» x4plus).
-Видно, что anime_6B делает линии чуть чище, но «съедает» растровые точки скринтона, а x4plus сохраняет тон:
+Сравнение фрагментов (слева направо: оригинал ×4; Real-ESRGAN anime_6B; Real-ESRGAN x4plus; **MangaJaNai**):
 
-![Сравнение: текст](examples/manga-upscale/compare_text.png)
+![Сравнение: текст и волосы](examples/manga-upscale/compare4_text.png)
 
-![Сравнение: тон и штриховка](examples/manga-upscale/compare_tone.png)
+![Сравнение: скринтон, лицо, повязка](examples/manga-upscale/compare4_tone.png)
 
-Варианты результата: [`x4_photo_x4plus.jpg`](examples/manga-upscale/x4_photo_x4plus.jpg) (рекомендуется для манги
-со скринтоном), [`x4_graphics_anime6b.jpg`](examples/manga-upscale/x4_graphics_anime6b.jpg),
+На этих фрагментах видно разницу подходов:
+
+- **anime_6B** («Графика») — линии чистые, но скринтон превращается в ровный серый;
+- **x4plus** («Фото») — скринтон сохраняет, но вместе с ним усиливает JPEG-шум и «рябь»;
+- **MangaJaNai** («Манга») — чистит линии/текст и заново рисует ровные регулярные точки тона.
+
+Другие варианты для этой же страницы:
+[`x4_manga_mangajanai.jpg`](examples/manga-upscale/x4_manga_mangajanai.jpg),
+[`x4_photo_x4plus.jpg`](examples/manga-upscale/x4_photo_x4plus.jpg),
+[`x4_graphics_anime6b.jpg`](examples/manga-upscale/x4_graphics_anime6b.jpg),
 [`x2_graphics_anime6b.jpg`](examples/manga-upscale/x2_graphics_anime6b.jpg) (1528×2400).
+
+Модели MangaJaNai — **CC BY-NC 4.0** (только некоммерческое использование, атрибуция
+the-database и Lolle2000la); подробности в [`models/README.txt`](models/README.txt).
 
 ## Требования
 
@@ -123,7 +137,12 @@ ImageEnhancerCLI.exe enhance "D:\Anime\Season1" --dry-run
 
 # Диагностика (ffmpeg, модели, DirectML) и загрузка моделей
 ImageEnhancerCLI.exe doctor
-ImageEnhancerCLI.exe models
+ImageEnhancerCLI.exe models          # базовые модели (фото/видео)
+ImageEnhancerCLI.exe models --all    # + все 7 корзин MangaJaNai (~226 МБ)
+
+
+# Манга: профиль MangaJaNai, масштаб ×4
+ImageEnhancerCLI.exe enhance "D:\Manga" --photo-profile manga --photo-scale 4
 ```
 
 Настройки GUI/CLI хранятся в `%LOCALAPPDATA%\ImageEnhancer\settings.toml`; CLI-флаги
@@ -152,11 +171,18 @@ ImageEnhancerCLI.exe models
 | `realesrgan_x4plus.onnx` | ×4 | фото |
 | `realesrgan_x4plus_anime_6b.onnx` | ×4 | графика/текст/иллюстрации |
 | `realesr-animevideov3-x4.onnx` | ×4 → выход ×2 | аниме-видео (официальные веса только ×4) |
+| `4x_MangaJaNai_<bucket>p_V1_ESRGAN_*.onnx` (7 шт.: 1200…2048) | ×4 (fp16) | манга, профиль «Манга»; качается лениво только нужная по высоте страницы корзина |
 
-Веса: [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause); архитектуры
-RRDBNet/SRVGGNetCompact — basicsr (Apache-2.0). Экспорт в ONNX: `scripts/export_onnx.py`
-(самодостаточный, с авто-скачиванием и проверкой весов). Манифест с размерами и SHA-256 вшит в
-бинарник из `models/manifest.json`; файлы раздаются через GitHub Releases (тег `models-v1`).
+Веса Real-ESRGAN: [xinntao/Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD-3-Clause);
+архитектуры RRDBNet/SRVGGNetCompact — basicsr (Apache-2.0). Экспорт в ONNX: `scripts/export_onnx.py`
+(самодостаточный, с авто-скачиванием и проверкой весов). Веса MangaJaNai:
+[the-database/MangaJaNai](https://github.com/the-database/MangaJaNai), ONNX-конверсия fp16 —
+[Lolle2000la](https://github.com/Lolle2000la/MangaJaNai/releases/tag/v3.0.0-onnx), файлы
+раздаются через [komi-kun/komi-kun-upscale-models](https://github.com/komi-kun/komi-kun-upscale-models/releases/tag/upscale-models-v1)
+(лицензия **CC BY-NC 4.0** — некоммерческое использование, атрибуция обязательна).
+
+Манифест с размерами, SHA-256, типом данных (`dtype: f16`) и URL вшит в бинарник из
+`models/manifest.json`; базовые модели раздаются через GitHub Releases (тег `models-v1`).
 
 ## Тесты
 
@@ -164,7 +190,8 @@ RRDBNet/SRVGGNetCompact — basicsr (Apache-2.0). Экспорт в ONNX: `scrip
 cargo test --lib --release
 ```
 
-9 unit-тестов: разбор fps/idet, экранирование путей concat, выбор фильтров по профилю,
+12 unit-тестов: целостность манифеста моделей, выбор корзины MangaJaNai по высоте страницы,
+сериализация настроек, разбор fps/idet, экранирование путей concat, выбор фильтров по профилю,
 сбор задач из файлов/папок, пропуск готовых файлов, флаги отмены/паузы.
 
 ## Структура проекта
@@ -198,4 +225,6 @@ scripts/           export_onnx.py, make_icon.py
 ## Лицензия
 
 MIT (код). ONNX Runtime — MIT (см. `runtime/ONNXRUNTIME_LICENSE.txt`), DirectML — по лицензии
-Microsoft; веса моделей — согласно их лицензиям (Real-ESRGAN BSD-3-Clause).
+Microsoft. Веса Real-ESRGAN — BSD-3-Clause. Веса MangaJaNai — CC BY-NC 4.0 (только
+некоммерческое использование; атрибуция: the-database — веса, Lolle2000la — ONNX-конверсия);
+они не входят в поставку и скачиваются по запросу пользователя.

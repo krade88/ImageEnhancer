@@ -91,3 +91,25 @@ Optional / not integrated: GFPGAN v1.4 face restoration ONNX
   tools/model_export/gfpgan_probe/gfpgan_1.4.onnx (not wired into the app).
   Upstream GFPGAN v1.4 (TencentARC/GFPGAN) is Apache-2.0; the FaceFusion model
   repo carries no explicit license metadata on HuggingFace.
+
+MangaJaNai ONNX models (B/W manga; profile "Манга")
+---------------------------------------------------
+Seven 4x models, each trained for a page-height bucket (1200, 1300, 1400,
+1500, 1600, 1920, 2048 px). The app picks the bucket nearest to the input
+height and downloads it lazily on first use (not stored in this repository).
+Interface: input "input" float16 NCHW RGB [0,1] [1,3,H,W] (grayscale pages),
+output "output" float16 NCHW RGB [1,3,4H,4W]; opset 17; 33,859,540 bytes each.
+
+  Original weights / project: MangaJaNai, by the-database
+    https://github.com/the-database/MangaJaNai
+  ONNX (fp16) conversion: Lolle2000la, release v3.0.0-onnx
+    https://github.com/Lolle2000la/MangaJaNai/releases/tag/v3.0.0-onnx
+  Re-hosted files (manifest "url"): komi-kun/komi-kun-upscale-models,
+    release upscale-models-v1
+    https://github.com/komi-kun/komi-kun-upscale-models/releases/tag/upscale-models-v1
+
+  Licence: CC BY-NC 4.0 (Attribution-NonCommercial 4.0 International).
+    Non-commercial use only. Attribution to the-database (weights) and
+    Lolle2000la (ONNX conversion) is required. The model files are separate
+    works and are NOT covered by the MIT licence of ImageEnhancer. The app
+    never bundles them; they are downloaded at the user's request.

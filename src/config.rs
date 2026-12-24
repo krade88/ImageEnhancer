@@ -21,6 +21,8 @@ pub enum PhotoProfile {
     Photo,
     /// Скриншоты, текст, графика, иллюстрации: Real-ESRGAN anime_6B (×4).
     Graphics,
+    /// Чёрно-белая манга: MangaJaNai 4x (восстанавливает скринтон, чистит линии/текст).
+    Manga,
 }
 
 impl PhotoProfile {
@@ -28,10 +30,11 @@ impl PhotoProfile {
         match self {
             Self::Photo => "Фото (реалистичные снимки)",
             Self::Graphics => "Графика, текст, скриншоты",
+            Self::Manga => "Манга (ч/б, скринтон)",
         }
     }
-    pub fn all() -> [Self; 2] {
-        [Self::Photo, Self::Graphics]
+    pub fn all() -> [Self; 3] {
+        [Self::Photo, Self::Graphics, Self::Manga]
     }
 }
 
@@ -174,8 +177,17 @@ pub struct ManifestEntry {
     pub scale: u32,
     pub sha256: String,
     pub size: u64,
-    /// "photo" | "anime_video"
+    /// "photo" | "anime_video" | "manga"
     pub kind: String,
+    /// Для MangaJaNai: высота страницы (px), под которую обучена модель (1200…2048).
+    #[serde(default)]
+    pub bucket: Option<u32>,
+    /// Тип входных/выходных данных модели: "f16" или отсутствует (f32).
+    #[serde(default)]
+    pub dtype: Option<String>,
+    /// Прямая ссылка на скачивание (если не задана — используется MODEL_RELEASE_BASE).
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 /// Манифест моделей вшит в бинарник (файл models/manifest.json).
@@ -196,4 +208,70 @@ pub fn manifest_entry(file: &str) -> Option<&'static ManifestEntry> {
 
 pub fn anime_video_entry() -> Option<&'static ManifestEntry> {
     manifest().iter().find(|e| e.kind == "anime_video")
+}
+
+/// Модели, которые скачиваются по требованию (не входят в «базовый» набор).
+pub fn is_lazy_model(e: &ManifestEntry) -> bool {
+    e.kind == "manga"
+}
+
+/// MangaJaNai: выбираем модель с ближайшей к высоте страницы «корзиной» (bucket).
+/// При равной разнице предпочтение — большей корзине.
+pub fn manga_entry_for_height(h: u32) -> Option<&'static ManifestEntry> {
+    manifest()
+        .iter()
+        .filter(|e| e.kind == "manga" && e.bucket.is_some())
+        .min_by_key(|e| {
+            let b = e.bucket.unwrap_or(1200) as i64;
+            ((b - h as i64).abs(), std::cmp::Reverse(b))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_entries_are_complete() {
+        let m = manifest();
+        assert!(!m.is_empty());
+        for e in m {
+            assert!(!e.file.is_empty());
+            assert!(e.size > 0, "{}: size", e.file);
+            assert_eq!(e.sha256.len(), 64, "{}: sha256", e.file);
+            assert!(e.scale >= 2);
+        }
+        assert!(m.iter().filter(|e| e.kind == "manga").count() >= 7);
+        assert!(m.iter().any(|e| e.kind == "photo"));
+        assert!(m.iter().any(|e| e.kind == "anime_video"));
+        assert!(m.iter().any(|e| e.dtype.as_deref() == Some("f16")));
+    }
+
+    #[test]
+    fn manga_bucket_is_nearest_to_height() {
+        assert_eq!(manga_entry_for_height(1200).unwrap().bucket, Some(1200));
+        assert_eq!(manga_entry_for_height(900).unwrap().bucket, Some(1200));
+        assert_eq!(manga_entry_for_height(1700).unwrap().bucket, Some(1600));
+        // 1550 одинаково близко к 1500 и 1600 — предпочитаем большую корзину.
+        assert_eq!(manga_entry_for_height(1550).unwrap().bucket, Some(1600));
+        assert_eq!(manga_entry_for_height(3000).unwrap().bucket, Some(2048));
+        let e = manga_entry_for_height(1200).unwrap();
+        assert_eq!(e.dtype.as_deref(), Some("f16"));
+        assert!(e.url.as_deref().unwrap().starts_with("https://"));
+    }
+
+    #[test]
+    fn settings_roundtrip_toml() {
+        let mut s = Settings::default();
+        s.photo_profile = PhotoProfile::Manga;
+        s.photo_scale = 4;
+        s.video_profile = VideoProfile::LiveAction;
+        s.video_quality = VideoQuality::Max;
+        let text = toml::to_string(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.photo_profile, PhotoProfile::Manga);
+        assert_eq!(back.photo_scale, 4);
+        assert_eq!(back.video_profile, VideoProfile::LiveAction);
+        assert_eq!(back.video_quality, VideoQuality::Max);
+    }
 }

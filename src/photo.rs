@@ -1,6 +1,8 @@
 //! Обработка фотографий: апскейл/реставрация, сохранение формата и метаданных.
 
-use crate::config::{PhotoProfile, MODEL_ANIME6B, MODEL_X2PLUS, MODEL_X4PLUS};
+use crate::config::{
+    manga_entry_for_height, PhotoProfile, MODEL_ANIME6B, MODEL_X2PLUS, MODEL_X4PLUS,
+};
 use crate::inference::ModelCache;
 use anyhow::{anyhow, bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -43,23 +45,35 @@ pub struct PhotoOutcome {
     pub device: String,
 }
 
-/// Профиль → (файл модели, коэффициент модели, нужен ли даунскейл на выходе).
-fn select_model(profile: PhotoProfile, requested_scale: u32) -> (&'static str, u32, Option<u32>) {
+/// Профиль → (файл модели, коэффициент модели, нужен ли даунскейл до requested_scale).
+fn select_model(
+    profile: PhotoProfile,
+    requested_scale: u32,
+    height: u32,
+) -> Result<(String, u32, bool)> {
     match profile {
         PhotoProfile::Photo => {
             if requested_scale >= 4 {
-                (MODEL_X4PLUS, 4, None)
+                Ok((MODEL_X4PLUS.to_string(), 4, false))
             } else {
-                (MODEL_X2PLUS, 2, None)
+                Ok((MODEL_X2PLUS.to_string(), 2, false))
             }
         }
         PhotoProfile::Graphics => {
             // anime_6B умеет только ×4; для ×2 делаем ×4 и уменьшаем в 2 раза Lanczos.
-            if requested_scale >= 4 {
-                (MODEL_ANIME6B, 4, None)
-            } else {
-                (MODEL_ANIME6B, 4, Some(2))
-            }
+            Ok((MODEL_ANIME6B.to_string(), 4, requested_scale < 4))
+        }
+        PhotoProfile::Manga => {
+            // MangaJaNai: модель выбирается по высоте страницы (1200…2048 px),
+            // чтобы частота растровых точек соответствовала оригиналу.
+            let entry = manga_entry_for_height(height)
+                .ok_or_else(|| anyhow!("в манифесте нет моделей MangaJaNai"))?;
+            let model_scale = entry.scale.max(1);
+            Ok((
+                entry.file.clone(),
+                model_scale,
+                requested_scale < model_scale,
+            ))
         }
     }
 }
@@ -81,14 +95,23 @@ pub fn process_photo(
     progress(0.04, "Декодирование");
     let decoded = image::load_from_memory_with_format(&src_bytes, format)
         .with_context(|| format!("декодирование {}", input.display()))?;
-    let rgb: RgbImage = decoded.to_rgb8();
+    let mut rgb: RgbImage = decoded.to_rgb8();
     let (w, h) = (rgb.width(), rgb.height());
     if w == 0 || h == 0 {
         bail!("пустое изображение");
     }
 
+    // MangaJaNai работает с чёрно-белыми страницами: переводим в градации серого (R=G=B).
+    if opts.profile == PhotoProfile::Manga {
+        let gray = image::imageops::grayscale(&rgb);
+        rgb = RgbImage::from_fn(w, h, |x, y| {
+            let g = gray.get_pixel(x, y).0[0];
+            image::Rgb([g, g, g])
+        });
+    }
+
     let requested = opts.scale.clamp(2, 4);
-    let (model_file, model_scale, downscale) = select_model(opts.profile, requested);
+    let (model_file, model_scale, downscale) = select_model(opts.profile, requested, h)?;
     let dst_w = w * requested;
     let dst_h = h * requested;
     let pixels = dst_w as u64 * dst_h as u64;
@@ -115,7 +138,7 @@ pub fn process_photo(
     };
     let mut dl_detail = String::new();
     {
-        let up = cache.get(model_file, &mut |file, done, total| {
+        let up = cache.get(&model_file, &mut |file, done, total| {
             dl_detail = download_detail(done, total);
             on_download(file, done, total);
         })?;
@@ -132,7 +155,7 @@ pub fn process_photo(
         let device = up.device.label().to_string();
 
         progress(0.92, "Сохранение");
-        let final_rgb: Vec<u8> = if downscale.is_some() {
+        let final_rgb: Vec<u8> = if downscale {
             let big = RgbImage::from_raw(up_w, up_h, upscaled)
                 .ok_or_else(|| anyhow!("ошибка сборки изображения после апскейла"))?;
             let small = image::imageops::resize(&big, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
@@ -165,7 +188,7 @@ pub fn process_photo(
             src_h: h,
             dst_w,
             dst_h,
-            model: model_file.to_string(),
+            model: model_file,
             device,
         })
     }

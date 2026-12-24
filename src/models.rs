@@ -52,8 +52,13 @@ pub fn is_model_ready(file: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Готовы ли базовые модели (без ленивых вроде MangaJaNai-корзин).
 pub fn all_models_ready() -> bool {
-    !manifest().is_empty() && manifest().iter().all(|e| is_model_ready(&e.file))
+    !manifest().is_empty()
+        && manifest()
+            .iter()
+            .filter(|e| !crate::config::is_lazy_model(e))
+            .all(|e| is_model_ready(&e.file))
 }
 
 /// Гарантирует наличие модели в кэше: скачивает с прогрессом, проверяет sha256.
@@ -81,7 +86,10 @@ pub fn ensure_model(
     }
 
     fs::create_dir_all(models_dir())?;
-    let url = format!("{MODEL_RELEASE_BASE}/{}", entry.file);
+    let url = entry
+        .url
+        .clone()
+        .unwrap_or_else(|| format!("{MODEL_RELEASE_BASE}/{}", entry.file));
     log::info!("Скачивание модели: {url}");
     let mut resp = ureq::get(&url)
         .call()
@@ -129,9 +137,16 @@ pub fn ensure_model(
     Ok(dst)
 }
 
-/// Скачивает/проверяет все модели из манифеста.
-pub fn ensure_all_models(on_progress: &mut dyn FnMut(&str, u64, Option<u64>)) -> Result<()> {
+/// Скачивает/проверяет модели из манифеста. `include_lazy` — включить и MangaJaNai-корзины
+/// (по умолчанию они качаются лениво при первой обработке манги).
+pub fn ensure_all_models(
+    include_lazy: bool,
+    on_progress: &mut dyn FnMut(&str, u64, Option<u64>),
+) -> Result<()> {
     for entry in manifest() {
+        if crate::config::is_lazy_model(entry) && !include_lazy {
+            continue;
+        }
         ensure_model(&entry.file, &mut |done, total| on_progress(&entry.file, done, total))?;
     }
     Ok(())

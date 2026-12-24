@@ -54,8 +54,12 @@ enum Cmd {
     },
     /// Проверить окружение: ffmpeg/ffprobe, модели, GPU (DirectML)
     Doctor,
-    /// Скачать и проверить все модели из манифеста
-    Models,
+    /// Скачать и проверить модели из манифеста (по умолчанию — базовые; --all — включая MangaJaNai)
+    Models {
+        /// Включить все корзины MangaJaNai (7 моделей × ~33 МБ, качаются лениво по мере надобности)
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn main() {
@@ -84,7 +88,7 @@ fn main() {
             dry_run,
         ),
         Cmd::Doctor => cmd_doctor(),
-        Cmd::Models => cmd_models(),
+        Cmd::Models { all } => cmd_models(all),
     };
     std::process::exit(code);
 }
@@ -319,9 +323,9 @@ fn cmd_doctor() -> i32 {
     0
 }
 
-fn cmd_models() -> i32 {
+fn cmd_models(include_manga: bool) -> i32 {
     let mut last_print: HashMap<String, u64> = HashMap::new();
-    let res = models::ensure_all_models(&mut |file, done, total| {
+    let res = models::ensure_all_models(include_manga, &mut |file, done, total| {
         let pct = total
             .filter(|t| *t > 0)
             .map(|t| (done as f64 * 100.0 / t as f64).round() as u64)

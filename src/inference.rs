@@ -1,5 +1,5 @@
 //! Инференс ONNX-моделей через ONNX Runtime (`ort`): DirectML (GPU) с откатом на CPU.
-//! Реализует тайловый апскейл RGB-изображений моделями Real-ESRGAN.
+//! Реализует тайловый апскейл RGB-изображений моделями Real-ESRGAN и MangaJaNai.
 //!
 //! onnxruntime.dll (DirectML-сборка) загружается динамически (`load-dynamic`) и ищется
 //! рядом с exe; сюда же кладётся DirectML.dll.
@@ -11,6 +11,7 @@
 use crate::config::manifest_entry;
 use crate::models::ensure_model;
 use anyhow::{anyhow, bail, Context, Result};
+use half::f16;
 use ort::ep;
 use ort::environment::Environment;
 use ort::session::Session;
@@ -94,6 +95,8 @@ pub struct Upscaler {
     pub overlap: u32,
     pub device: Device,
     pub model_file: String,
+    /// Модель принимает/возвращает float16 (например, MangaJaNai).
+    pub fp16: bool,
 }
 
 impl Upscaler {
@@ -111,6 +114,10 @@ impl Upscaler {
         if tile <= 2 * overlap {
             bail!("слишком маленький тайл: {tile}");
         }
+        let fp16 = manifest_entry(model_file)
+            .and_then(|e| e.dtype.as_deref())
+            .map(|d| d.eq_ignore_ascii_case("f16"))
+            .unwrap_or(false);
 
         let mut device = Device::Cpu;
         let mut session: Option<Session> = None;
@@ -152,6 +159,7 @@ impl Upscaler {
             overlap,
             device,
             model_file: model_file.to_string(),
+            fp16,
         })
     }
 
@@ -211,19 +219,35 @@ impl Upscaler {
                     }
                 }
 
-                let tensor = Tensor::from_array((
-                    vec![1i64, 3, t as i64, t as i64],
-                    input.clone(),
-                ))
-                .context("создание входного тензора")?;
+                let shape = vec![1i64, 3, t as i64, t as i64];
+                let outputs = if self.fp16 {
+                    let input_f16: Vec<f16> = input.iter().map(|&v| f16::from_f32(v)).collect();
+                    let tensor = Tensor::from_array((shape, input_f16))
+                        .context("создание входного тензора (f16)")?;
+                    self.session
+                        .run(ort::inputs!["input" => tensor])
+                        .with_context(|| format!("инференс модели {}", self.model_file))?
+                } else {
+                    let tensor = Tensor::from_array((shape, input.clone()))
+                        .context("создание входного тензора")?;
+                    self.session
+                        .run(ort::inputs!["input" => tensor])
+                        .with_context(|| format!("инференс модели {}", self.model_file))?
+                };
 
-                let outputs = self
-                    .session
-                    .run(ort::inputs!["input" => tensor])
-                    .with_context(|| format!("инференс модели {}", self.model_file))?;
-                let (_shape, data) = outputs[0]
-                    .try_extract_tensor::<f32>()
-                    .context("чтение выходного тензора")?;
+                let converted: Vec<f32>;
+                let data: &[f32] = if self.fp16 {
+                    let (_shape, d) = outputs[0]
+                        .try_extract_tensor::<f16>()
+                        .context("чтение выходного тензора (f16)")?;
+                    converted = d.iter().map(|v| v.to_f32()).collect();
+                    &converted
+                } else {
+                    let (_shape, d) = outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .context("чтение выходного тензора")?;
+                    d
+                };
                 if data.len() != 3 * plane_out {
                     bail!(
                         "неожиданный размер выхода модели: {} (ожидалось 3×{}×{}={})",
@@ -244,19 +268,19 @@ impl Upscaler {
                 }
                 let copy_w = core.min(out_w - dst_x);
                 let copy_h = core.min(out_h - dst_y);
-
-                for oy in 0..copy_h {
-                    let sy = src_off + oy;
-                    let dst_start = ((dst_y + oy) * out_w + dst_x) * 3;
-                    let dst_row = &mut out[dst_start..dst_start + copy_w * 3];
-                    for ox in 0..copy_w {
-                        let sx = src_off + ox;
-                        let idx = sy * tw + sx;
-                        dst_row[ox * 3] = to_u8(data[idx]);
-                        dst_row[ox * 3 + 1] = to_u8(data[plane_out + idx]);
-                        dst_row[ox * 3 + 2] = to_u8(data[2 * plane_out + idx]);
-                    }
-                }
+                copy_core(
+                    &mut out,
+                    out_w,
+                    dst_x,
+                    dst_y,
+                    copy_w,
+                    copy_h,
+                    src_off,
+                    src_off,
+                    tw,
+                    plane_out,
+                    data,
+                );
             }
         }
 
@@ -267,6 +291,34 @@ impl Upscaler {
 #[inline]
 fn to_u8(v: f32) -> u8 {
     (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_core(
+    out: &mut [u8],
+    out_w: usize,
+    dst_x: usize,
+    dst_y: usize,
+    copy_w: usize,
+    copy_h: usize,
+    src_x0: usize,
+    src_y0: usize,
+    tile_w: usize,
+    plane_out: usize,
+    data: &[f32],
+) {
+    for oy in 0..copy_h {
+        let sy = src_y0 + oy;
+        let dst_start = ((dst_y + oy) * out_w + dst_x) * 3;
+        let dst_row = &mut out[dst_start..dst_start + copy_w * 3];
+        for ox in 0..copy_w {
+            let sx = src_x0 + ox;
+            let idx = sy * tile_w + sx;
+            dst_row[ox * 3] = to_u8(data[idx]);
+            dst_row[ox * 3 + 1] = to_u8(data[plane_out + idx]);
+            dst_row[ox * 3 + 2] = to_u8(data[2 * plane_out + idx]);
+        }
+    }
 }
 
 /// Кэш загруженных моделей в рамках одного запуска обработки.
@@ -300,11 +352,12 @@ impl ModelCache {
             })?;
             let up = Upscaler::load(model_file, scale, self.tile, self.use_gpu)?;
             log::info!(
-                "Модель {} загружена: устройство {}, масштаб ×{}, тайл {}",
+                "Модель {} загружена: устройство {}, масштаб ×{}, тайл {}, {}",
                 model_file,
                 up.device.label(),
                 up.scale,
-                up.tile
+                up.tile,
+                if up.fp16 { "fp16" } else { "fp32" }
             );
             self.loaded.insert(model_file.to_string(), up);
         }

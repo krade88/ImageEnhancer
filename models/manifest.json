@@ -30,5 +30,82 @@
     "sha256": "7486bff51bfe9e4f0eec58a578e0835759fa9eabe0bc54a7932c7a2264e5a7d0",
     "size": 2492892,
     "kind": "anime_video"
+  },
+  {
+    "name": "mangajanai_4x_1200p",
+    "file": "4x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx",
+    "scale": 4,
+    "sha256": "35c34e4e846239421ec874c9bac1d8a0c4f5cccfbd39af028292ef0e438671e7",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 1200,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx"
+  },
+  {
+    "name": "mangajanai_4x_1300p",
+    "file": "4x_MangaJaNai_1300p_V1_ESRGAN_75k.onnx",
+    "scale": 4,
+    "sha256": "3bac04e572ee70efbcfcb5e03659426d6c921f9d5fc851118ab76880902dd2e8",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 1300,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_1300p_V1_ESRGAN_75k.onnx"
+  },
+  {
+    "name": "mangajanai_4x_1400p",
+    "file": "4x_MangaJaNai_1400p_V1_ESRGAN_105k.onnx",
+    "scale": 4,
+    "sha256": "5e34e632a790a7a22be3b67d106e26c88af28caa72ce57b0553b1ea3a01f6225",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 1400,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_1400p_V1_ESRGAN_105k.onnx"
+  },
+  {
+    "name": "mangajanai_4x_1500p",
+    "file": "4x_MangaJaNai_1500p_V1_ESRGAN_105k.onnx",
+    "scale": 4,
+    "sha256": "0207630b16f5898d502007e7cc7f9ae176607afad3fa106a0770fefbdf2f19de",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 1500,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_1500p_V1_ESRGAN_105k.onnx"
+  },
+  {
+    "name": "mangajanai_4x_1600p",
+    "file": "4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx",
+    "scale": 4,
+    "sha256": "dc945390d875e708307b171519bb1afb56e265a078ae9f74498de0f7c1fa02e7",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 1600,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_1600p_V1_ESRGAN_70k.onnx"
+  },
+  {
+    "name": "mangajanai_4x_1920p",
+    "file": "4x_MangaJaNai_1920p_V1_ESRGAN_105k.onnx",
+    "scale": 4,
+    "sha256": "9c66ec4b7dc80cfc12e9679399ea365f1ab15e812b99ef311151f89217ce55e6",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 1920,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_1920p_V1_ESRGAN_105k.onnx"
+  },
+  {
+    "name": "mangajanai_4x_2048p",
+    "file": "4x_MangaJaNai_2048p_V1_ESRGAN_70k.onnx",
+    "scale": 4,
+    "sha256": "5de460fe67f132269332b1f1efce48c28cb6e53951f476338ca1ce855eb95c8a",
+    "size": 33859540,
+    "kind": "manga",
+    "bucket": 2048,
+    "dtype": "f16",
+    "url": "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/4x_MangaJaNai_2048p_V1_ESRGAN_70k.onnx"
   }
 ]
