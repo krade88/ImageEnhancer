@@ -8,10 +8,16 @@ float32, single self-contained .onnx file, no external data).
 
 Common ONNX interface
 ---------------------
-  input : name "input",  float32, NCHW, RGB, values in [0, 1]
+  All Real-ESRGAN models in this directory are stored in float16 (as well as MangaJaNai):
+  input : name "input",  float16, NCHW, RGB, values in [0, 1]
           shape [1, 3, H, W]  (batch fixed 1, H/W dynamic: dim names height/width)
-  output: name "output", float32, NCHW, RGB (roughly [0, 1])
+  output: name "output", float16, NCHW, RGB (roughly [0, 1])
           shape [1, 3, scale*H, scale*W]  (dim names out_height/out_width)
+  (The ONNX files were converted from the fp32 exports with onnxconverter-common 1.16,
+  scripts/convert_models_fp16.py; Resize nodes are kept in fp32 with Cast at their borders.
+  On DirectML fp16 is 1.5-2x faster than fp32 per tile and file size is halved;
+  PSNR(fp16 vs fp32) on a real 320x320 photo tile: x2plus 60.1 dB, x4plus 59.0 dB,
+  anime_6B 62.9 dB, animevideov3 68.6 dB.)
   Note: output symbolic dims were renamed from height/width to out_height/out_width
   (scripts/patch_onnx_dims.py) so that ONNX Runtime's free-dimension override can pin
   the input tile (height/width = tile size) without conflicting with the output shape.

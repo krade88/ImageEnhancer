@@ -273,29 +273,6 @@ impl Upscaler {
                         .with_context(|| format!("инференс модели {}", self.model_file))?
                 };
 
-                let converted: Vec<f32>;
-                let data: &[f32] = if self.fp16 {
-                    let (_shape, d) = outputs[0]
-                        .try_extract_tensor::<f16>()
-                        .context("чтение выходного тензора (f16)")?;
-                    converted = d.iter().map(|v| v.to_f32()).collect();
-                    &converted
-                } else {
-                    let (_shape, d) = outputs[0]
-                        .try_extract_tensor::<f32>()
-                        .context("чтение выходного тензора")?;
-                    d
-                };
-                if data.len() != 3 * plane_out {
-                    bail!(
-                        "неожиданный размер выхода модели: {} (ожидалось 3×{}×{}={})",
-                        data.len(),
-                        th,
-                        tw,
-                        3 * plane_out
-                    );
-                }
-
                 // Переносим валидное «ядро» тайла (без перекрытия) в итоговое изображение.
                 let core = s * scale;
                 let src_off = o * scale;
@@ -306,19 +283,42 @@ impl Upscaler {
                 }
                 let copy_w = core.min(out_w - dst_x);
                 let copy_h = core.min(out_h - dst_y);
-                copy_core(
-                    &mut out,
-                    out_w,
-                    dst_x,
-                    dst_y,
-                    copy_w,
-                    copy_h,
-                    src_off,
-                    src_off,
-                    tw,
-                    plane_out,
-                    data,
-                );
+                // Пишем напрямую из fp16/fp32, без промежуточного Vec<f32> на весь тайл.
+                if self.fp16 {
+                    let (_shape, d) = outputs[0]
+                        .try_extract_tensor::<f16>()
+                        .context("чтение выходного тензора (f16)")?;
+                    if d.len() != 3 * plane_out {
+                        bail!(
+                            "неожиданный размер выхода модели: {} (ожидалось 3×{}×{}={})",
+                            d.len(),
+                            th,
+                            tw,
+                            3 * plane_out
+                        );
+                    }
+                    copy_core(
+                        &mut out, out_w, dst_x, dst_y, copy_w, copy_h, src_off, src_off, tw,
+                        plane_out, d,
+                    );
+                } else {
+                    let (_shape, d) = outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .context("чтение выходного тензора")?;
+                    if d.len() != 3 * plane_out {
+                        bail!(
+                            "неожиданный размер выхода модели: {} (ожидалось 3×{}×{}={})",
+                            d.len(),
+                            th,
+                            tw,
+                            3 * plane_out
+                        );
+                    }
+                    copy_core(
+                        &mut out, out_w, dst_x, dst_y, copy_w, copy_h, src_off, src_off, tw,
+                        plane_out, d,
+                    );
+                }
             }
         }
 
@@ -331,8 +331,24 @@ fn to_u8(v: f32) -> u8 {
     (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
+trait ToF32Val {
+    fn to_f32_val(self) -> f32;
+}
+impl ToF32Val for f32 {
+    #[inline]
+    fn to_f32_val(self) -> f32 {
+        self
+    }
+}
+impl ToF32Val for f16 {
+    #[inline]
+    fn to_f32_val(self) -> f32 {
+        f16::to_f32(self)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn copy_core(
+fn copy_core<S: Copy + ToF32Val>(
     out: &mut [u8],
     out_w: usize,
     dst_x: usize,
@@ -343,7 +359,7 @@ fn copy_core(
     src_y0: usize,
     tile_w: usize,
     plane_out: usize,
-    data: &[f32],
+    data: &[S],
 ) {
     for oy in 0..copy_h {
         let sy = src_y0 + oy;
@@ -352,9 +368,9 @@ fn copy_core(
         for ox in 0..copy_w {
             let sx = src_x0 + ox;
             let idx = sy * tile_w + sx;
-            dst_row[ox * 3] = to_u8(data[idx]);
-            dst_row[ox * 3 + 1] = to_u8(data[plane_out + idx]);
-            dst_row[ox * 3 + 2] = to_u8(data[2 * plane_out + idx]);
+            dst_row[ox * 3] = to_u8(data[idx].to_f32_val());
+            dst_row[ox * 3 + 1] = to_u8(data[plane_out + idx].to_f32_val());
+            dst_row[ox * 3 + 2] = to_u8(data[2 * plane_out + idx].to_f32_val());
         }
     }
 }

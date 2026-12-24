@@ -10,3 +10,4 @@
 test_*
 /manga
 /manga2
+/tools/cuda_test

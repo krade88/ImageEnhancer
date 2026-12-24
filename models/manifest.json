@@ -3,33 +3,37 @@
     "name": "realesrgan_x2plus",
     "file": "realesrgan_x2plus.onnx",
     "scale": 2,
-    "sha256": "10d3c6a0c7906fe8e02e453e09a4fe2022c19390dd98239ced27557219c2130a",
-    "size": 67075997,
-    "kind": "photo"
+    "sha256": "d9f1fb48e7df6ca0847d679876326dda937c08bb973969eccb324c1fe34ca572",
+    "size": 33669436,
+    "kind": "photo",
+    "dtype": "f16"
   },
   {
     "name": "realesrgan_x4plus",
     "file": "realesrgan_x4plus.onnx",
     "scale": 4,
-    "sha256": "54b3a368e9b2783836ca3d2c3528cb0a5f5f12f853d230058f9079295371bc9a",
-    "size": 67051642,
-    "kind": "photo"
+    "sha256": "fb9640c9e6d44604e007fdc710765592ea1b3cf7b4a9c19a4ad4143c5203a20e",
+    "size": 33655451,
+    "kind": "photo",
+    "dtype": "f16"
   },
   {
     "name": "realesrgan_x4plus_anime_6b",
     "file": "realesrgan_x4plus_anime_6b.onnx",
     "scale": 4,
-    "sha256": "aa350d0897addc87f91687db72fe0d2db42601c060d9e1e233004a7530cf0206",
-    "size": 17939967,
-    "kind": "photo"
+    "sha256": "e74f00c487d1b6aafebea31d33d916e63182caa2f82384bfa8d9c37315b5ef37",
+    "size": 9004736,
+    "kind": "photo",
+    "dtype": "f16"
   },
   {
     "name": "realesr-animevideov3-x4",
     "file": "realesr-animevideov3-x4.onnx",
     "scale": 4,
-    "sha256": "b049499657635ed280d15ef7aa644121f0a34b0c7fc4d0f95c3575d00295f1b1",
-    "size": 2492900,
-    "kind": "anime_video"
+    "sha256": "39041a74dc6e4a76f29377f5117834f886487ed8108fa327454f4e624162a3ed",
+    "size": 1250392,
+    "kind": "anime_video",
+    "dtype": "f16"
   },
   {
     "name": "mangajanai_4x_1200p",
