@@ -20,6 +20,8 @@ pub struct VideoOptions {
     pub preset: String,
     pub crf: u8,
     pub segment_secs: f64,
+    /// Размер тайла; 0 — автоподбор под разрешение видео.
+    pub tile: u32,
 }
 
 pub struct VideoOutcome {
@@ -520,9 +522,16 @@ pub fn process_video(
     let work = work_dir_for(input);
     fs::create_dir_all(&work).with_context(|| format!("создание {}", work.display()))?;
 
+    // Тайл: 0 — автоподбор под разрешение видео (минимум лишних вычислений на краях).
+    let tile = if opts.tile == 0 {
+        crate::inference::optimal_tile(info.width, info.height)
+    } else {
+        opts.tile.clamp(64, 1024)
+    };
+
     // Грузим (и при необходимости скачиваем) модель.
     let mut dl_note = String::new();
-    let up = cache.get(&model_file, &mut |file, done, total| {
+    let up = cache.get(&model_file, tile, &mut |file, done, total| {
         dl_note = match total {
             Some(t) if t > 0 => format!(
                 "Загрузка модели {:.0}% ({} из {} МБ)",

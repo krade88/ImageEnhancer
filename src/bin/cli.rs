@@ -39,7 +39,7 @@ enum Cmd {
         /// Качество видео
         #[arg(long, value_enum)]
         video_quality: Option<VideoQuality>,
-        /// Размер тайла апскейлера (входные пиксели, по умолчанию 320)
+        /// Размер тайла апскейлера (входные пиксели; 0 — автоподбор под размер кадра)
         #[arg(long)]
         tile: Option<u32>,
         /// Перезаписывать существующие результаты
@@ -123,7 +123,7 @@ fn cmd_enhance(
         settings.video_quality = v;
     }
     if let Some(v) = tile {
-        settings.tile = v.clamp(64, 1024);
+        settings.tile = if v == 0 { 0 } else { v.clamp(64, 1024) };
     }
     if overwrite {
         settings.overwrite = true;

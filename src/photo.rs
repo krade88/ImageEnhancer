@@ -124,6 +124,13 @@ pub fn process_photo(
         );
     }
 
+    // Тайл: 0 — автоподбор под размер кадра (минимум лишних вычислений на краях).
+    let tile = if opts.tile == 0 {
+        crate::inference::optimal_tile(w, h)
+    } else {
+        opts.tile.clamp(64, 1024)
+    };
+
     progress(0.08, "Подготовка модели");
     let download_detail = |done: u64, total: Option<u64>| -> String {
         match total {
@@ -138,7 +145,7 @@ pub fn process_photo(
     };
     let mut dl_detail = String::new();
     {
-        let up = cache.get(&model_file, &mut |file, done, total| {
+        let up = cache.get(&model_file, tile, &mut |file, done, total| {
             dl_detail = download_detail(done, total);
             on_download(file, done, total);
         })?;

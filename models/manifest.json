@@ -3,32 +3,32 @@
     "name": "realesrgan_x2plus",
     "file": "realesrgan_x2plus.onnx",
     "scale": 2,
-    "sha256": "1e81e71da5289193e8ee3df7d762868bd665f2624b2453ff52fea8d1a7d281ae",
-    "size": 67075989,
+    "sha256": "10d3c6a0c7906fe8e02e453e09a4fe2022c19390dd98239ced27557219c2130a",
+    "size": 67075997,
     "kind": "photo"
   },
   {
     "name": "realesrgan_x4plus",
     "file": "realesrgan_x4plus.onnx",
     "scale": 4,
-    "sha256": "863cc55ef1f43a851418253eb475318634993fbe8c2c3aadec3737d727296e68",
-    "size": 67051634,
+    "sha256": "54b3a368e9b2783836ca3d2c3528cb0a5f5f12f853d230058f9079295371bc9a",
+    "size": 67051642,
     "kind": "photo"
   },
   {
     "name": "realesrgan_x4plus_anime_6b",
     "file": "realesrgan_x4plus_anime_6b.onnx",
     "scale": 4,
-    "sha256": "487c28b6933127b764af85615cdef5b62b6ac8e693cfaa58007875639538e50b",
-    "size": 17939959,
+    "sha256": "aa350d0897addc87f91687db72fe0d2db42601c060d9e1e233004a7530cf0206",
+    "size": 17939967,
     "kind": "photo"
   },
   {
     "name": "realesr-animevideov3-x4",
     "file": "realesr-animevideov3-x4.onnx",
     "scale": 4,
-    "sha256": "7486bff51bfe9e4f0eec58a578e0835759fa9eabe0bc54a7932c7a2264e5a7d0",
-    "size": 2492892,
+    "sha256": "b049499657635ed280d15ef7aa644121f0a34b0c7fc4d0f95c3575d00295f1b1",
+    "size": 2492900,
     "kind": "anime_video"
   },
   {

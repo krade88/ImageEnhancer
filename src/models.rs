@@ -75,14 +75,26 @@ pub fn ensure_model(
         );
     }
     let dst = model_path(file);
+    let marker = marker_path(&dst);
 
     if dst.exists() {
         let size_ok = fs::metadata(&dst).map(|m| m.len() == entry.size).unwrap_or(false);
-        if size_ok && sha256_file(&dst).map(|h| h == entry.sha256).unwrap_or(false) {
-            return Ok(dst);
+        if size_ok {
+            // Быстрый путь: файл уже проверялся, ожидаемый sha256 записан рядом.
+            let marker_ok = fs::read_to_string(&marker)
+                .map(|s| s.trim() == entry.sha256)
+                .unwrap_or(false);
+            if marker_ok {
+                return Ok(dst);
+            }
+            if sha256_file(&dst).map(|h| h == entry.sha256).unwrap_or(false) {
+                let _ = fs::write(&marker, &entry.sha256);
+                return Ok(dst);
+            }
         }
         log::warn!("Файл модели {file} повреждён или устарел — перекачиваю");
         let _ = fs::remove_file(&dst);
+        let _ = fs::remove_file(&marker);
     }
 
     fs::create_dir_all(models_dir())?;
@@ -134,7 +146,15 @@ pub fn ensure_model(
         );
     }
     fs::rename(&part, &dst)?;
+    let _ = fs::write(&marker, &entry.sha256);
     Ok(dst)
+}
+
+/// Путь к маркеру проверки: `<модель>.onnx.sha256`.
+fn marker_path(dst: &Path) -> PathBuf {
+    let mut s = dst.as_os_str().to_os_string();
+    s.push(".sha256");
+    PathBuf::from(s)
 }
 
 /// Скачивает/проверяет модели из манифеста. `include_lazy` — включить и MangaJaNai-корзины

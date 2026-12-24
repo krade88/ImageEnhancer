@@ -203,7 +203,7 @@ pub fn run_tasks(
     ctrl: &RunControl,
     emit: &dyn Fn(EngineEvent),
 ) -> RunSummary {
-    let mut cache = ModelCache::new(!settings.force_cpu, settings.tile.max(64));
+    let mut cache = ModelCache::new(!settings.force_cpu);
     let mut summary = RunSummary::default();
 
     for (idx, task) in tasks.iter().enumerate() {
@@ -272,6 +272,7 @@ pub fn run_tasks(
                     preset: settings.video_quality.preset().to_string(),
                     crf: settings.video_quality.crf(),
                     segment_secs: 10.0,
+                    tile: settings.tile,
                 };
                 let mut progress = |f: f32, d: &str| {
                     emit(EngineEvent::TaskProgress {

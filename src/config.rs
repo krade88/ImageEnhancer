@@ -112,7 +112,7 @@ pub struct Settings {
     pub overwrite: bool,
     /// Принудительно считать на CPU, без GPU.
     pub force_cpu: bool,
-    /// Размер тайла для апскейлера (входные пиксели).
+    /// Размер тайла для апскейлера (входные пиксели). 0 — автоподбор под размер кадра.
     pub tile: u32,
 }
 
@@ -126,7 +126,7 @@ impl Default for Settings {
             face_restore: false,
             overwrite: false,
             force_cpu: false,
-            tile: 320,
+            tile: 0,
         }
     }
 }
@@ -138,10 +138,19 @@ impl Settings {
 
     pub fn load() -> Self {
         match std::fs::read_to_string(Self::path()) {
-            Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
-                log::warn!("Не удалось разобрать настройки: {e}. Использую значения по умолчанию.");
-                Self::default()
-            }),
+            Ok(text) => match toml::from_str::<Settings>(&text) {
+                Ok(mut s) => {
+                    // Миграция: 320 — старое значение по умолчанию, теперь это авто-подбор (0).
+                    if s.tile == 320 {
+                        s.tile = 0;
+                    }
+                    s
+                }
+                Err(e) => {
+                    log::warn!("Не удалось разобрать настройки: {e}. Использую значения по умолчанию.");
+                    Self::default()
+                }
+            },
             Err(_) => Self::default(),
         }
     }

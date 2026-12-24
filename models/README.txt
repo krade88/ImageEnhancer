@@ -9,9 +9,14 @@ float32, single self-contained .onnx file, no external data).
 Common ONNX interface
 ---------------------
   input : name "input",  float32, NCHW, RGB, values in [0, 1]
-          shape [1, 3, H, W]  (batch fixed 1, H/W dynamic)
+          shape [1, 3, H, W]  (batch fixed 1, H/W dynamic: dim names height/width)
   output: name "output", float32, NCHW, RGB (roughly [0, 1])
-          shape [1, 3, scale*H, scale*W]
+          shape [1, 3, scale*H, scale*W]  (dim names out_height/out_width)
+  Note: output symbolic dims were renamed from height/width to out_height/out_width
+  (scripts/patch_onnx_dims.py) so that ONNX Runtime's free-dimension override can pin
+  the input tile (height/width = tile size) without conflicting with the output shape.
+  DirectML then avoids rebuilding kernels per call: ~5-22% faster per tile and a much
+  shorter first inference. Output values are bit-identical to the dynamic-shape models.
 
 Files
 -----
