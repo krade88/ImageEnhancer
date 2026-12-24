@@ -52,8 +52,10 @@
 
 ## Примеры
 
+### Пример 1: страница с выраженным скринтоном
+
 Апскейл страницы манги: 764×1200 → 3056×4800. Исходник и все результаты лежат в
-[`examples/manga-upscale/`](examples/manga-upscale/).
+[`examples/manga-upscale/`](examples/manga-upscale/README.md).
 
 **Профиль «Манга (ч/б, скринтон)» — MangaJaNai 4x-1200p (≈4.5 с на RTX 4070, fp16/DirectML):**
 линии и фуригана чистые, а растровые точки скринтона восстановлены в регулярный рисунок.
@@ -82,6 +84,36 @@
 
 Модели MangaJaNai — **CC BY-NC 4.0** (только некоммерческое использование, атрибуция
 the-database и Lolle2000la); подробности в [`models/README.txt`](models/README.txt).
+
+### Пример 2: цифровая манга с гладкими градиентами
+
+Страница 836×1200 → **3344×4800** (×4, RTX 4070). Исходник, результаты и подробные подписи —
+в [`examples/manga2-upscale/`](examples/manga2-upscale/README.md).
+
+| Оригинал (836×1200) | «Манга» — MangaJaNai (4.9 с) | «Графика» — anime_6B (2.4 с) | «Фото» — x4plus (5.6 с) |
+|---|---|---|---|
+| ![Оригинал](examples/manga2-upscale/original.jpg) | ![MangaJaNai: скринтон перерисован](examples/manga2-upscale/x4_manga_mangajanai.jpg) | ![anime_6B: гладкие градиенты, чистые линии](examples/manga2-upscale/x4_graphics_anime6b.jpg) | ![x4plus: сохранена текстура, есть шум](examples/manga2-upscale/x4_photo_x4plus.jpg) |
+| Исходник | Линии и текст чистые, но серые градиенты превращены в выраженный скринтон — «печатный» вид | Линии и текст чистые, гладкие градиенты сохранены — **рекомендуется для этой страницы** | Текстура и тон сохранены, но заметнее JPEG-шум вдоль линий |
+
+Сравнение фрагментов (слева направо: **оригинал → anime_6B → x4plus → MangaJaNai**):
+
+![Кепка проводника и лицо: оригинал | anime_6B | x4plus | MangaJaNai](examples/manga2-upscale/compare_conductor.png)
+
+*Кепка проводника: у anime_6B ровный серый и чистые линии; x4plus сохраняет фактуру, но
+добавляет шум; MangaJaNai рисует крупные регулярные точки скринтона.*
+
+![Волосы со спины и текст: оригинал | anime_6B | x4plus | MangaJaNai](examples/manga2-upscale/compare_middle.png)
+
+*Волосы и пиджак: anime_6B/x4plus сохраняют гладкий градиент, MangaJaNai заменяет его плотной
+сеткой точек.*
+
+![Причёска и плечо: оригинал | anime_6B | x4plus | MangaJaNai](examples/manga2-upscale/compare_bottom.png)
+
+*Серые участки: у MangaJaNai они залиты Halftone-точками, у anime_6B — гладкие.*
+
+Вся страница (уменьшено до 836×1200): **оригинал | anime_6B | MangaJaNai**:
+
+![Вся страница: оригинал | anime_6B | MangaJaNai](examples/manga2-upscale/compare_full_original_graphics_manga.png)
 
 ## Требования
 
