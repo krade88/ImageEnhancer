@@ -156,10 +156,16 @@ pub fn process_photo(
 
         progress(0.92, "Сохранение");
         let final_rgb: Vec<u8> = if downscale {
-            let big = RgbImage::from_raw(up_w, up_h, upscaled)
-                .ok_or_else(|| anyhow!("ошибка сборки изображения после апскейла"))?;
-            let small = image::imageops::resize(&big, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
-            small.into_raw()
+            if up_w == dst_w * 2 && up_h == dst_h * 2 {
+                // Турбо-путь ×4→×2: усреднение 2×2 в линейном свете (скринтон без муара).
+                crate::resize::downscale2x_linear(&upscaled, up_w, up_h)
+            } else {
+                let big = RgbImage::from_raw(up_w, up_h, upscaled)
+                    .ok_or_else(|| anyhow!("ошибка сборки изображения после апскейла"))?;
+                let small =
+                    image::imageops::resize(&big, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+                small.into_raw()
+            }
         } else {
             upscaled
         };

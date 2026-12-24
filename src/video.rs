@@ -646,16 +646,21 @@ pub fn process_video(
                     Ok(v) => v,
                     Err(e) => break Some(e.context("апскейл кадра")),
                 };
-                let Some(big_img) = image::RgbImage::from_raw(big_w, big_h, big) else {
-                    break Some(anyhow!("ошибка сборки кадра после апскейла"));
-                };
-                let small = image::imageops::resize(
-                    &big_img,
-                    out_w,
-                    out_h,
-                    image::imageops::FilterType::Lanczos3,
-                );
-                small.into_raw()
+                if big_w == out_w * 2 && big_h == out_h * 2 {
+                    // ×4→×2 в линейном свете: меньше муара и точнее тон.
+                    crate::resize::downscale2x_linear(&big, big_w, big_h)
+                } else {
+                    let Some(big_img) = image::RgbImage::from_raw(big_w, big_h, big) else {
+                        break Some(anyhow!("ошибка сборки кадра после апскейла"));
+                    };
+                    let small = image::imageops::resize(
+                        &big_img,
+                        out_w,
+                        out_h,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    small.into_raw()
+                }
             };
 
             let stdin = enc.child.stdin.as_mut().expect("stdin кодера");

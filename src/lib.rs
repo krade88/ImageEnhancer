@@ -5,6 +5,7 @@ pub mod inference;
 pub mod models;
 pub mod photo;
 pub mod pipeline;
+pub mod resize;
 pub mod video;
 
 /// Ошибка отмены пользователем (используется для мягкого завершения пайплайна).

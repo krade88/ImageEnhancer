@@ -36,6 +36,7 @@ impl PhotoProfile {
     pub fn all() -> [Self; 3] {
         [Self::Photo, Self::Graphics, Self::Manga]
     }
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
