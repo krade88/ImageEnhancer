@@ -233,40 +233,60 @@ impl Upscaler {
         let plane_out = th * tw;
 
         let mut out = vec![0u8; out_w * out_h * 3];
-        let mut input = vec![0f32; 3 * plane_tile];
+        let mut input32 = vec![0f32; 3 * plane_tile];
+        let mut input16 = vec![f16::ZERO; 3 * plane_tile];
 
         for ky in 0..ny {
             for kx in 0..nx {
                 let px0 = kx * s;
                 let py0 = ky * s;
 
-                // Заполняем тайл T×T (RGB → NCHW f32 [0,1]) с повтором крайних пикселей.
-                for ty in 0..t {
-                    let yy = (py0 + ty) as isize - o as isize;
-                    let yy = yy.clamp(0, h as isize - 1) as usize;
-                    let src_row = &rgb[yy * w * 3..(yy + 1) * w * 3];
-                    let row_off = ty * t;
-                    for tx in 0..t {
-                        let xx = (px0 + tx) as isize - o as isize;
-                        let xx = xx.clamp(0, w as isize - 1) as usize;
-                        let p = &src_row[xx * 3..xx * 3 + 3];
-                        let idx = row_off + tx;
-                        input[idx] = p[0] as f32 * (1.0 / 255.0);
-                        input[plane_tile + idx] = p[1] as f32 * (1.0 / 255.0);
-                        input[2 * plane_tile + idx] = p[2] as f32 * (1.0 / 255.0);
+                // Заполняем тайл T×T (RGB → NCHW) с повтором крайних пикселей.
+                // Для fp16 — сразу через таблицу u8→f16, без промежуточного fp32.
+                if self.fp16 {
+                    let lut = u8_to_f16_lut();
+                    for ty in 0..t {
+                        let yy = (py0 + ty) as isize - o as isize;
+                        let yy = yy.clamp(0, h as isize - 1) as usize;
+                        let src_row = &rgb[yy * w * 3..(yy + 1) * w * 3];
+                        let row_off = ty * t;
+                        for tx in 0..t {
+                            let xx = (px0 + tx) as isize - o as isize;
+                            let xx = xx.clamp(0, w as isize - 1) as usize;
+                            let p = &src_row[xx * 3..xx * 3 + 3];
+                            let idx = row_off + tx;
+                            input16[idx] = lut[p[0] as usize];
+                            input16[plane_tile + idx] = lut[p[1] as usize];
+                            input16[2 * plane_tile + idx] = lut[p[2] as usize];
+                        }
+                    }
+                } else {
+                    for ty in 0..t {
+                        let yy = (py0 + ty) as isize - o as isize;
+                        let yy = yy.clamp(0, h as isize - 1) as usize;
+                        let src_row = &rgb[yy * w * 3..(yy + 1) * w * 3];
+                        let row_off = ty * t;
+                        for tx in 0..t {
+                            let xx = (px0 + tx) as isize - o as isize;
+                            let xx = xx.clamp(0, w as isize - 1) as usize;
+                            let p = &src_row[xx * 3..xx * 3 + 3];
+                            let idx = row_off + tx;
+                            input32[idx] = p[0] as f32 * (1.0 / 255.0);
+                            input32[plane_tile + idx] = p[1] as f32 * (1.0 / 255.0);
+                            input32[2 * plane_tile + idx] = p[2] as f32 * (1.0 / 255.0);
+                        }
                     }
                 }
 
                 let shape = vec![1i64, 3, t as i64, t as i64];
                 let outputs = if self.fp16 {
-                    let input_f16: Vec<f16> = input.iter().map(|&v| f16::from_f32(v)).collect();
-                    let tensor = Tensor::from_array((shape, input_f16))
+                    let tensor = Tensor::from_array((shape, input16.clone()))
                         .context("создание входного тензора (f16)")?;
                     self.session
                         .run(ort::inputs!["input" => tensor])
                         .with_context(|| format!("инференс модели {}", self.model_file))?
                 } else {
-                    let tensor = Tensor::from_array((shape, input.clone()))
+                    let tensor = Tensor::from_array((shape, input32.clone()))
                         .context("создание входного тензора")?;
                     self.session
                         .run(ort::inputs!["input" => tensor])
@@ -297,7 +317,7 @@ impl Upscaler {
                             3 * plane_out
                         );
                     }
-                    copy_core(
+                    copy_core_f16(
                         &mut out, out_w, dst_x, dst_y, copy_w, copy_h, src_off, src_off, tw,
                         plane_out, d,
                     );
@@ -314,7 +334,7 @@ impl Upscaler {
                             3 * plane_out
                         );
                     }
-                    copy_core(
+                    copy_core_f32(
                         &mut out, out_w, dst_x, dst_y, copy_w, copy_h, src_off, src_off, tw,
                         plane_out, d,
                     );
@@ -331,24 +351,33 @@ fn to_u8(v: f32) -> u8 {
     (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8
 }
 
-trait ToF32Val {
-    fn to_f32_val(self) -> f32;
+/// Таблица всех 65536 значений f16 → u8 (0..255) для быстрой записи выходных тайлов.
+fn f16_to_u8_lut() -> &'static [u8; 65536] {
+    static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = Box::new([0u8; 65536]);
+        for (i, v) in t.iter_mut().enumerate() {
+            *v = to_u8(f16::from_bits(i as u16).to_f32());
+        }
+        t
+    })
+    .as_ref()
 }
-impl ToF32Val for f32 {
-    #[inline]
-    fn to_f32_val(self) -> f32 {
-        self
-    }
-}
-impl ToF32Val for f16 {
-    #[inline]
-    fn to_f32_val(self) -> f32 {
-        f16::to_f32(self)
-    }
+
+/// Таблица u8 → f16(v/255) для заполнения входного тайла без промежуточного fp32.
+fn u8_to_f16_lut() -> &'static [f16; 256] {
+    static LUT: OnceLock<[f16; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [f16::ZERO; 256];
+        for (i, v) in t.iter_mut().enumerate() {
+            *v = f16::from_f32(i as f32 / 255.0);
+        }
+        t
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn copy_core<S: Copy + ToF32Val>(
+fn copy_core_f32(
     out: &mut [u8],
     out_w: usize,
     dst_x: usize,
@@ -359,7 +388,7 @@ fn copy_core<S: Copy + ToF32Val>(
     src_y0: usize,
     tile_w: usize,
     plane_out: usize,
-    data: &[S],
+    data: &[f32],
 ) {
     for oy in 0..copy_h {
         let sy = src_y0 + oy;
@@ -368,9 +397,38 @@ fn copy_core<S: Copy + ToF32Val>(
         for ox in 0..copy_w {
             let sx = src_x0 + ox;
             let idx = sy * tile_w + sx;
-            dst_row[ox * 3] = to_u8(data[idx].to_f32_val());
-            dst_row[ox * 3 + 1] = to_u8(data[plane_out + idx].to_f32_val());
-            dst_row[ox * 3 + 2] = to_u8(data[2 * plane_out + idx].to_f32_val());
+            dst_row[ox * 3] = to_u8(data[idx]);
+            dst_row[ox * 3 + 1] = to_u8(data[plane_out + idx]);
+            dst_row[ox * 3 + 2] = to_u8(data[2 * plane_out + idx]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_core_f16(
+    out: &mut [u8],
+    out_w: usize,
+    dst_x: usize,
+    dst_y: usize,
+    copy_w: usize,
+    copy_h: usize,
+    src_x0: usize,
+    src_y0: usize,
+    tile_w: usize,
+    plane_out: usize,
+    data: &[f16],
+) {
+    let lut = f16_to_u8_lut();
+    for oy in 0..copy_h {
+        let sy = src_y0 + oy;
+        let dst_start = ((dst_y + oy) * out_w + dst_x) * 3;
+        let dst_row = &mut out[dst_start..dst_start + copy_w * 3];
+        for ox in 0..copy_w {
+            let sx = src_x0 + ox;
+            let idx = sy * tile_w + sx;
+            dst_row[ox * 3] = lut[data[idx].to_bits() as usize];
+            dst_row[ox * 3 + 1] = lut[data[plane_out + idx].to_bits() as usize];
+            dst_row[ox * 3 + 2] = lut[data[2 * plane_out + idx].to_bits() as usize];
         }
     }
 }
@@ -460,5 +518,18 @@ mod tests {
         assert_eq!(optimal_tile(1920, 1080), 416);
         assert_eq!(optimal_tile(640, 480), 192);
         assert_eq!(optimal_tile(320, 240), 352);
+    }
+
+    #[test]
+    fn f16_luts_are_consistent() {
+        let l = f16_to_u8_lut();
+        assert_eq!(l[f16::from_f32(1.0).to_bits() as usize], 255);
+        assert_eq!(l[f16::from_f32(0.0).to_bits() as usize], 0);
+        assert_eq!(l[f16::from_f32(0.5).to_bits() as usize], 128);
+        let li = u8_to_f16_lut();
+        for v in [0u8, 1, 64, 128, 254, 255] {
+            let diff = (li[v as usize].to_f32() - v as f32 / 255.0).abs();
+            assert!(diff < 1e-3, "v={v} diff={diff}");
+        }
     }
 }

@@ -271,7 +271,9 @@ pub fn run_tasks(
                     profile: settings.video_profile,
                     preset: settings.video_quality.preset().to_string(),
                     crf: settings.video_quality.crf(),
-                    segment_secs: 10.0,
+                    // 60 с на сегмент: меньше перезапусков x265 и стабильнее rate-control,
+                    // при этом докачка после прерывания теряет не больше минуты.
+                    segment_secs: 60.0,
                     tile: settings.tile,
                 };
                 let mut progress = |f: f32, d: &str| {
