@@ -275,6 +275,7 @@ pub fn run_tasks(
                     // при этом докачка после прерывания теряет не больше минуты.
                     segment_secs: 60.0,
                     tile: settings.tile,
+                    target: settings.video_target,
                 };
                 let mut progress = |f: f32, d: &str| {
                     emit(EngineEvent::TaskProgress {

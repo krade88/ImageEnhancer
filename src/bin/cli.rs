@@ -1,7 +1,7 @@
 //! Консольный интерфейс ImageEnhancer: обработка файлов/папок, диагностика, загрузка моделей.
 
 use clap::{Parser, Subcommand};
-use image_enhancer::config::{PhotoProfile, Settings, VideoProfile, VideoQuality};
+use image_enhancer::config::{PhotoProfile, Settings, VideoProfile, VideoQuality, VideoTarget};
 use image_enhancer::models;
 use image_enhancer::pipeline::{collect_tasks, run_tasks, EngineEvent, RunControl, TaskKind};
 use std::collections::HashMap;
@@ -39,6 +39,9 @@ enum Cmd {
         /// Качество видео
         #[arg(long, value_enum)]
         video_quality: Option<VideoQuality>,
+        /// Целевое разрешение видео: x2, 1080p, 1440p, 4k (высота 2160 с сохранением пропорций)
+        #[arg(long, value_enum)]
+        video_target: Option<VideoTarget>,
         /// Размер тайла апскейлера (входные пиксели; 0 — автоподбор под размер кадра)
         #[arg(long)]
         tile: Option<u32>,
@@ -72,6 +75,7 @@ fn main() {
             photo_scale,
             video_profile,
             video_quality,
+            video_target,
             tile,
             overwrite,
             cpu,
@@ -82,6 +86,7 @@ fn main() {
             photo_scale,
             video_profile,
             video_quality,
+            video_target,
             tile,
             overwrite,
             cpu,
@@ -100,6 +105,7 @@ fn cmd_enhance(
     photo_scale: Option<u32>,
     video_profile: Option<VideoProfile>,
     video_quality: Option<VideoQuality>,
+    video_target: Option<VideoTarget>,
     tile: Option<u32>,
     overwrite: bool,
     cpu: bool,
@@ -121,6 +127,9 @@ fn cmd_enhance(
     }
     if let Some(v) = video_quality {
         settings.video_quality = v;
+    }
+    if let Some(v) = video_target {
+        settings.video_target = v;
     }
     if let Some(v) = tile {
         settings.tile = if v == 0 { 0 } else { v.clamp(64, 1024) };

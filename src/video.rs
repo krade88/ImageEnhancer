@@ -2,7 +2,7 @@
 //! апскейл через ONNX → кодирование x265 10-bit → мукс с аудио/сабами в MKV.
 //! Обработка идёт сегментами с возможностью докачки (resume).
 
-use crate::config::{anime_video_entry, VideoProfile, MODEL_X2PLUS};
+use crate::config::{anime_video_entry, VideoProfile, VideoTarget, MODEL_X2PLUS, MODEL_X4PLUS};
 use crate::inference::ModelCache;
 use crate::pipeline::RunControl;
 use crate::Cancelled;
@@ -22,6 +22,33 @@ pub struct VideoOptions {
     pub segment_secs: f64,
     /// Размер тайла; 0 — автоподбор под разрешение видео.
     pub tile: u32,
+    /// Целевое разрешение (×2 / 1080p / 1440p / 4K).
+    pub target: VideoTarget,
+}
+
+/// Итоговые размеры кадра (чётные — требование yuv420p) для целевого разрешения.
+/// Для 4K высота 2160, ширина — по пропорциям исходника (480p 4:3 → 2880×2160).
+/// Если исходник уже не меньше целевой высоты, размеры остаются исходными (чётными).
+pub fn target_dims(w: u32, h: u32, target: VideoTarget) -> (u32, u32) {
+    let even = |v: u32| (v / 2 * 2).max(2);
+    match target {
+        VideoTarget::X2 => (even(w.saturating_mul(2)), even(h.saturating_mul(2))),
+        VideoTarget::P1080 | VideoTarget::P1440 | VideoTarget::Uhd2160 => {
+            let th = match target {
+                VideoTarget::P1080 => 1080,
+                VideoTarget::P1440 => 1440,
+                VideoTarget::Uhd2160 => 2160,
+                VideoTarget::X2 => unreachable!(),
+            };
+            if th <= h {
+                (even(w), even(h))
+            } else {
+                let out_h = even(th);
+                let out_w = even((w as f64 * out_h as f64 / h as f64).round() as u32);
+                (out_w, out_h)
+            }
+        }
+    }
 }
 
 pub struct VideoOutcome {
@@ -46,6 +73,8 @@ pub struct VideoInfo {
     pub video_codec: String,
     pub audio_streams: usize,
     pub subtitle_codecs: Vec<String>,
+    /// Sample aspect ratio (например, 8:9 у анаморфного DVD 720×480). None — квадратные пиксели.
+    pub sar: Option<(u32, u32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -113,6 +142,14 @@ pub fn probe(input: &Path) -> Result<VideoInfo> {
         .filter_map(|s| s["codec_name"].as_str().map(|c| c.to_ascii_lowercase()))
         .collect();
 
+    // SAR вида "8:9" (анаморфный DVD); "0:1"/"1:1"/"N/A" игнорируем.
+    let sar = vs["sample_aspect_ratio"].as_str().and_then(|s| {
+        let (n, d) = s.split_once(':')?;
+        let n: u32 = n.trim().parse().ok()?;
+        let d: u32 = d.trim().parse().ok()?;
+        (n > 0 && d > 0 && n != d).then_some((n, d))
+    });
+
     Ok(VideoInfo {
         width,
         height,
@@ -123,6 +160,7 @@ pub fn probe(input: &Path) -> Result<VideoInfo> {
         video_codec: vs["codec_name"].as_str().unwrap_or("?").to_string(),
         audio_streams,
         subtitle_codecs,
+        sar,
     })
 }
 
@@ -389,14 +427,30 @@ fn spawn_decoder(
 }
 
 /// Кодер сегмента: принимает RGB24-кадры в stdin, пишет x265 10-bit в MKV.
+#[allow(clippy::too_many_arguments)]
 fn spawn_encoder(
     out_path: &Path,
+    in_w: u32,
+    in_h: u32,
     out_w: u32,
     out_h: u32,
     fps_str: &str,
     preset: &str,
     crf: u8,
+    sar: Option<&str>,
 ) -> Result<Running> {
+    // SAR сохраняем (анаморфные DVD-рипы): пиксели апскейлятся равномерно, пропорции — в метаданных.
+    // Если входной кадр не совпадает с целевым размером (например, 480p → 4K после модели ×4),
+    // доводку делает swscale ffmpeg (SIMD/потоки) в том же проходе, что и перевод в yuv420p10le.
+    let mut vf = if in_w != out_w || in_h != out_h {
+        format!("scale={out_w}:{out_h}:flags=lanczos:out_color_matrix=bt709:out_range=tv")
+    } else {
+        "scale=out_color_matrix=bt709:out_range=tv".to_string()
+    };
+    vf.push_str(",format=yuv420p10le");
+    if let Some(s) = sar {
+        vf.push_str(&format!(",setsar={s}"));
+    }
     let mut cmd = Command::new(ffmpeg_bin());
     cmd.args([
         "-y",
@@ -408,13 +462,13 @@ fn spawn_encoder(
         "-pix_fmt",
         "rgb24",
         "-s",
-        &format!("{out_w}x{out_h}"),
+        &format!("{in_w}x{in_h}"),
         "-r",
         fps_str,
         "-i",
         "pipe:0",
         "-vf",
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le",
+        &vf,
         "-c:v",
         "libx265",
         "-preset",
@@ -496,24 +550,28 @@ pub fn process_video(
         log::info!("Фильтры видео: {} ({})", plan.note, plan.vf);
     }
 
-    // Цель по умолчанию — ×2 от исходника (пользователь может изменить в будущих версиях).
-    let target_scale: u32 = 2;
+    // Итоговые размеры (чётные — требование yuv420p): ×2 либо целевая высота (1080/1440/2160).
+    let (out_w, out_h) = target_dims(info.width, info.height, opts.target);
 
     // Выбор модели.
+    // Live-action: для 480p и цели ≥1440p берём x4plus (×4), иначе x2plus (×2).
     let (model_file, model_scale) = match opts.profile {
-        VideoProfile::LiveAction => (MODEL_X2PLUS.to_string(), 2u32),
+        VideoProfile::LiveAction => {
+            if info.height <= 600 && out_h >= 1440 {
+                (MODEL_X4PLUS.to_string(), 4u32)
+            } else {
+                (MODEL_X2PLUS.to_string(), 2u32)
+            }
+        }
         VideoProfile::AnimeOld | VideoProfile::AnimeHd => match anime_video_entry() {
             Some(e) => (e.file.clone(), e.scale.max(1)),
             None => (MODEL_X2PLUS.to_string(), 2u32),
         },
     };
-    // Если модель умеет только ×4 (например, animevideov3), целимся в ×2:
-    // считаем ×4 и уменьшаем до целевого размера Lanczos-фильтром.
-    let need_downscale = model_scale != target_scale;
-
-    // Итоговые размеры (чётные — требование yuv420p).
-    let out_w = ((info.width * target_scale) / 2 * 2).max(2);
-    let out_h = ((info.height * target_scale) / 2 * 2).max(2);
+    // Полный выход модели (может совпадать с целевым, быть вдвое больше для ×4→×2
+    // или меньше цели — тогда после модели кадр дотягивается Lanczos до целевого размера).
+    let big_w = info.width * model_scale;
+    let big_h = info.height * model_scale;
 
     let k_frames = (opts.segment_secs * plan.fps_out).round().max(1.0) as usize;
     let est_total_frames = (info.duration * plan.fps_out).round().max(1.0) as u64;
@@ -606,8 +664,30 @@ pub fn process_video(
 
         let mut dec = spawn_decoder(input, &plan.vf, start, k_frames)
             .with_context(|| format!("запуск декодера (сегмент {seg_idx})"))?;
-        let mut enc = spawn_encoder(&part_path, out_w, out_h, &plan.fps_str, &opts.preset, opts.crf)
-            .with_context(|| format!("запуск кодера (сегмент {seg_idx})"))?;
+        let sar_str = info.sar.map(|(n, d)| format!("{n}/{d}"));
+        // Три случая масштабирования кадра:
+        //  - big == out: кадр модели идёт в кодер как есть;
+        //  - big == out*2: уменьшение ×4→×2 в Rust (линейный свет, скринтон-безопасно);
+        //  - иначе (например, 480p → 4K: модель дала ×4 = 1920p): кадр модели идёт в кодер,
+        //    а доводку до целевого размера делает swscale ffmpeg (быстрее и многопоточно).
+        let encoder_side_scale = !(big_w == out_w && big_h == out_h) && !(big_w == out_w * 2 && big_h == out_h * 2);
+        let (enc_in_w, enc_in_h) = if encoder_side_scale {
+            (big_w, big_h)
+        } else {
+            (out_w, out_h)
+        };
+        let mut enc = spawn_encoder(
+            &part_path,
+            enc_in_w,
+            enc_in_h,
+            out_w,
+            out_h,
+            &plan.fps_str,
+            &opts.preset,
+            opts.crf,
+            sar_str.as_deref(),
+        )
+        .with_context(|| format!("запуск кодера (сегмент {seg_idx})"))?;
 
         let mut frames_done: u64 = 0;
         let seg_err: Option<anyhow::Error> = loop {
@@ -631,7 +711,8 @@ pub fn process_video(
                 Err(e) => break Some(anyhow!("чтение кадров из декодера: {e}")),
             }
 
-            let upscaled = if !need_downscale {
+            let upscaled = if big_w == out_w && big_h == out_h {
+                // Выход модели точно совпадает с целевым размером (без ресайза).
                 match up.upscale_rgb(
                     &fbuf,
                     info.width as usize,
@@ -643,8 +724,6 @@ pub fn process_video(
                     Err(e) => break Some(e.context("апскейл кадра")),
                 }
             } else {
-                let big_w = info.width * model_scale;
-                let big_h = info.height * model_scale;
                 let big = match up.upscale_rgb(
                     &fbuf,
                     info.width as usize,
@@ -659,16 +738,8 @@ pub fn process_video(
                     // ×4→×2 в линейном свете: меньше муара и точнее тон.
                     crate::resize::downscale2x_linear(&big, big_w, big_h)
                 } else {
-                    let Some(big_img) = image::RgbImage::from_raw(big_w, big_h, big) else {
-                        break Some(anyhow!("ошибка сборки кадра после апскейла"));
-                    };
-                    let small = image::imageops::resize(
-                        &big_img,
-                        out_w,
-                        out_h,
-                        image::imageops::FilterType::Lanczos3,
-                    );
-                    small.into_raw()
+                    // Доводку до цели делает swscale в кодере (см. encoder_side_scale).
+                    big
                 }
             };
 
@@ -850,6 +921,7 @@ mod tests {
             video_codec: "h264".to_string(),
             audio_streams: 1,
             subtitle_codecs: vec![],
+            sar: None,
         };
         // Без анализа (несуществующий файл) — только denoise для старого аниме.
         let plan_old = plan_filters(Path::new("Z:\\nonexistent\\ep.mkv"), &info, VideoProfile::AnimeOld);
@@ -868,5 +940,20 @@ mod tests {
         let plan = plan_filters(Path::new("Z:\\nonexistent\\ep.mkv"), &interlaced, VideoProfile::LiveAction);
         assert!(plan.vf.contains("bwdif"));
         assert!(plan.note.contains("деинтерлейс"));
+    }
+
+    #[test]
+    fn target_dims_for_480p_and_4k() {
+        assert_eq!(target_dims(640, 480, VideoTarget::X2), (1280, 960));
+        assert_eq!(target_dims(640, 480, VideoTarget::Uhd2160), (2880, 2160));
+        // 854×480 — не точное 16:9 (1.779), поэтому ширина округляется до чётного: 3842.
+        assert_eq!(target_dims(854, 480, VideoTarget::Uhd2160), (3842, 2160));
+        assert_eq!(target_dims(853, 480, VideoTarget::Uhd2160), (3838, 2160));
+        assert_eq!(target_dims(1920, 1080, VideoTarget::Uhd2160), (3840, 2160));
+        assert_eq!(target_dims(1920, 1080, VideoTarget::P1080), (1920, 1080));
+        assert_eq!(target_dims(1280, 720, VideoTarget::P1080), (1920, 1080));
+        assert_eq!(target_dims(1440, 1080, VideoTarget::X2), (2880, 2160));
+        // DVD 720×480 (SAR 8:9): пиксели ×4.5 → 3240×2160, SAR в метаданных даёт дисплей 2880×2160 (4:3).
+        assert_eq!(target_dims(720, 480, VideoTarget::Uhd2160), (3240, 2160));
     }
 }

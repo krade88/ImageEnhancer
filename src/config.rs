@@ -98,6 +98,37 @@ impl VideoQuality {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoTarget {
+    /// ×2 от исходного разрешения (по умолчанию).
+    #[value(name = "x2")]
+    X2,
+    /// Высота 1080p с сохранением пропорций.
+    #[value(name = "1080p")]
+    P1080,
+    /// Высота 1440p с сохранением пропорций.
+    #[value(name = "1440p")]
+    P1440,
+    /// 4K: высота 2160p с сохранением пропорций (для 480p 4:3 → 2880×2160, 16:9 → 3840×2160).
+    #[value(name = "4k")]
+    Uhd2160,
+}
+
+impl VideoTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::X2 => "×2 от исходника",
+            Self::P1080 => "1080p",
+            Self::P1440 => "1440p",
+            Self::Uhd2160 => "4K (2160p)",
+        }
+    }
+    pub fn all() -> [Self; 4] {
+        [Self::X2, Self::P1080, Self::P1440, Self::Uhd2160]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -106,6 +137,8 @@ pub struct Settings {
     pub photo_scale: u32,
     pub video_profile: VideoProfile,
     pub video_quality: VideoQuality,
+    /// Целевое разрешение видео: ×2 или фиксированная высота (1080/1440/2160).
+    pub video_target: VideoTarget,
     /// Опциональное восстановление лиц (GFPGAN) — задел на будущее.
     pub face_restore: bool,
     /// Перезаписывать уже существующие результаты (иначе — пропускать).
@@ -123,6 +156,7 @@ impl Default for Settings {
             photo_scale: 2,
             video_profile: VideoProfile::AnimeOld,
             video_quality: VideoQuality::Balanced,
+            video_target: VideoTarget::X2,
             face_restore: false,
             overwrite: false,
             force_cpu: false,

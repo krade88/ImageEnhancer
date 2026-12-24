@@ -2,7 +2,7 @@
 
 use eframe::egui;
 use egui::{Color32, RichText};
-use image_enhancer::config::{PhotoProfile, Settings, VideoProfile, VideoQuality};
+use image_enhancer::config::{PhotoProfile, Settings, VideoProfile, VideoQuality, VideoTarget};
 use image_enhancer::models;
 use image_enhancer::pipeline::{
     collect_tasks, run_tasks, EngineEvent, RunControl, RunSummary, Task, TaskKind,
@@ -352,7 +352,15 @@ impl eframe::App for App {
                             "video_profile",
                             &mut self.settings.video_profile,
                             &VideoProfile::all().map(|p| (p, p.label())),
-                            300.0,
+                            250.0,
+                        );
+                        ui.label("Цель:");
+                        changed |= combo_enum(
+                            ui,
+                            "video_target",
+                            &mut self.settings.video_target,
+                            &VideoTarget::all().map(|t| (t, t.label())),
+                            150.0,
                         );
                         ui.label("Качество:");
                         changed |= combo_enum(
@@ -360,7 +368,7 @@ impl eframe::App for App {
                             "video_quality",
                             &mut self.settings.video_quality,
                             &VideoQuality::all().map(|q| (q, q.label())),
-                            260.0,
+                            235.0,
                         );
                     });
                     ui.end_row();
