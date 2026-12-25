@@ -1,12 +1,12 @@
 //! Очередь задач, сбор файлов из путей/папок, общий раннер для GUI и CLI.
 
-use crate::config::{Settings, MODEL_ANIME6B};
+use crate::config::{MODEL_ANIME6B, Settings};
 use crate::inference::ModelCache;
-use crate::{photo, video, Cancelled};
-use std::collections::HashSet;
+use crate::{Cancelled, photo, video};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskKind {
@@ -68,11 +68,40 @@ pub fn out_file_for(input: &Path, kind: TaskKind, out_dir: &Path) -> PathBuf {
 /// Для файла результат кладётся в `<его папка>/enhanced/`; для папки — в
 /// `<папка>/enhanced/<относительный путь>/`. Вложенные `enhanced` пропускаются.
 pub fn collect_tasks(inputs: &[PathBuf]) -> Vec<Task> {
+    collect_tasks_to(inputs, None).expect("стандартное размещение результатов")
+}
+
+fn path_key(path: &Path) -> String {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_owned())
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase()
+}
+
+/// Сохраняет относительные пути и исключает папку выдачи из обхода.
+pub fn collect_tasks_to(inputs: &[PathBuf], output: Option<&Path>) -> anyhow::Result<Vec<Task>> {
+    let dest_key = output.map(path_key);
+    if let Some(dir) = output {
+        anyhow::ensure!(!dir.is_file(), "Путь результата указывает на файл");
+        for src in inputs {
+            let root = if src.is_dir() {
+                src.as_path()
+            } else {
+                src.parent().unwrap_or(Path::new("."))
+            };
+            anyhow::ensure!(
+                Some(path_key(&root.join("."))) != dest_key,
+                "Выберите папку результатов, отличную от папки исходников"
+            );
+        }
+    }
     let mut tasks = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     let mut push = |input: &Path, kind: TaskKind, out_dir: PathBuf, tasks: &mut Vec<Task>| {
-        let key = input.to_string_lossy().to_ascii_lowercase();
+        let key = path_key(input);
         if !seen.insert(key) {
             return;
         }
@@ -89,15 +118,30 @@ pub fn collect_tasks(inputs: &[PathBuf]) -> Vec<Task> {
         if inp.is_file() {
             if let Some(kind) = task_kind(inp) {
                 let parent = inp.parent().unwrap_or_else(|| Path::new("."));
-                push(inp, kind, parent.join("enhanced"), &mut tasks);
+                push(
+                    inp,
+                    kind,
+                    output
+                        .map(Path::to_owned)
+                        .unwrap_or_else(|| parent.join("enhanced")),
+                    &mut tasks,
+                );
             }
         } else if inp.is_dir() {
-            let root_out = inp.join("enhanced");
+            let root_out = output
+                .map(Path::to_owned)
+                .unwrap_or_else(|| inp.join("enhanced"));
             let walker = walkdir::WalkDir::new(inp)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|e| {
                     if e.depth() > 0 && e.file_type().is_dir() {
+                        if dest_key
+                            .as_ref()
+                            .is_some_and(|dest| path_key(e.path()) == *dest)
+                        {
+                            return false;
+                        }
                         let name = e.file_name().to_string_lossy();
                         if name.eq_ignore_ascii_case("enhanced") || name.starts_with(".ie_tmp") {
                             return false;
@@ -124,7 +168,74 @@ pub fn collect_tasks(inputs: &[PathBuf]) -> Vec<Task> {
             }
         }
     }
-    tasks
+    resolve_video_names(&mut tasks);
+    // Вручную выбранный файл из enhanced/ тоже может быть исходником.
+    // Резервируем ВСЕ исходники до выбора имён, независимо от порядка задач.
+    let mut used = seen;
+    for task in &mut tasks {
+        let original = task.out_file.clone();
+        let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+        let ext = original.extension().unwrap_or_default().to_string_lossy();
+        let mut n = 1;
+        loop {
+            let key = path_key(&task.out_file);
+            if used.insert(key) {
+                break;
+            }
+            n += 1;
+            task.out_file = task.out_dir.join(format!("{stem} ({n}).{ext}"));
+        }
+    }
+    Ok(tasks)
+}
+
+/// Учитываем и соседние видео вне очереди, чтобы запуск одного файла и
+/// запуск всей папки давали одни и те же имена. Один просмотр на каталог.
+fn resolve_video_names(tasks: &mut [Task]) {
+    let mut groups = HashMap::<PathBuf, Vec<&mut Task>>::new();
+    for task in tasks.iter_mut().filter(|t| t.kind == TaskKind::Video) {
+        let parent = task.input.parent().unwrap_or(Path::new(""));
+        let dir = std::path::absolute(parent.join(".")).unwrap_or_else(|_| parent.to_owned());
+        groups.entry(dir).or_default().push(task);
+    }
+    for (dir, group) in groups {
+        let mut names = HashMap::<String, HashSet<String>>::new();
+        let mut register = |path: &Path| {
+            if let (Some(stem), Some(ext)) = (path.file_stem(), path.extension()) {
+                names
+                    .entry(stem.to_string_lossy().to_lowercase())
+                    .or_default()
+                    .insert(ext.to_string_lossy().to_lowercase());
+            }
+        };
+        for task in &group {
+            register(&task.input);
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if task_kind(&path) == Some(TaskKind::Video) && path.is_file() {
+                    register(&path);
+                }
+            }
+        }
+        for task in group {
+            let stem = task.input.file_stem().unwrap().to_string_lossy();
+            if names[&stem.to_lowercase()].len() > 1 {
+                let ext = task
+                    .input
+                    .extension()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_lowercase();
+                let mut unique = format!("{stem} ({ext})");
+                while names.contains_key(&unique.to_lowercase()) {
+                    unique.push('_');
+                }
+                task.out_file = task.out_dir.join(format!("{unique}.mkv"));
+            }
+        }
+    }
 }
 
 /// Управление выполнением: отмена и пауза.
@@ -149,6 +260,17 @@ impl RunControl {
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<(), Cancelled> {
+        while self.is_paused() && !self.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        if self.is_cancelled() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -207,7 +329,7 @@ pub fn run_tasks(
     let mut summary = RunSummary::default();
 
     for (idx, task) in tasks.iter().enumerate() {
-        if ctrl.is_cancelled() {
+        if ctrl.checkpoint().is_err() {
             summary.cancelled = true;
             break;
         }
@@ -228,7 +350,15 @@ pub fn run_tasks(
             continue;
         }
 
-        let result: anyhow::Result<String> = match task.kind {
+        let result: anyhow::Result<String> = crate::resources::check_space(
+            &task.out_dir,
+            if task.kind == TaskKind::Video {
+                32 * crate::resources::MIB
+            } else {
+                crate::resources::MIB
+            },
+        )
+        .and_then(|_| match task.kind {
             TaskKind::Photo => {
                 let opts = photo::PhotoOptions::from_settings(settings);
                 let mut progress = |f: f32, d: &str| {
@@ -246,17 +376,18 @@ pub fn run_tasks(
                         total,
                     })
                 };
-                photo::process_photo(
+                photo::process_photo_controlled(
                     &task.input,
                     &task.out_file,
                     &opts,
                     &mut cache,
+                    ctrl,
                     &mut on_download,
                     &mut progress,
                 )
                 .map(|o| {
                     format!(
-                        "{}×{} → {}×{} • {} • {}",
+                        "{}×{} / {}×{} • {} • {}",
                         o.src_w,
                         o.src_h,
                         o.dst_w,
@@ -267,16 +398,7 @@ pub fn run_tasks(
                 })
             }
             TaskKind::Video => {
-                let opts = video::VideoOptions {
-                    profile: settings.video_profile,
-                    preset: settings.video_quality.preset().to_string(),
-                    crf: settings.video_quality.crf(),
-                    // 60 с на сегмент: меньше перезапусков x265 и стабильнее rate-control,
-                    // при этом докачка после прерывания теряет не больше минуты.
-                    segment_secs: 60.0,
-                    tile: settings.tile,
-                    target: settings.video_target,
-                };
+                let opts = video::VideoOptions::from(settings);
                 let mut progress = |f: f32, d: &str| {
                     emit(EngineEvent::TaskProgress {
                         idx,
@@ -303,11 +425,13 @@ pub fn run_tasks(
                 )
                 .map(|o| {
                     format!(
-                        "→ {}×{} • {} • {} • {} сегм.{}",
+                        "{}×{} • {} • {} • {} • {:.2} FPS • {} сегм.{}",
                         o.out_w,
                         o.out_h,
                         short_model(&o.model),
                         o.device,
+                        o.encoder.label(),
+                        o.fps,
                         o.segments,
                         if o.resumed_segments > 0 {
                             format!(" (докачано {})", o.resumed_segments)
@@ -317,7 +441,7 @@ pub fn run_tasks(
                     )
                 })
             }
-        };
+        });
 
         match result {
             Ok(message) => {
@@ -385,6 +509,55 @@ mod tests {
     }
 
     #[test]
+    fn custom_output_skips_itself_and_avoids_collisions() {
+        let root = temp_root("custom");
+        let dst = root.join("output");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("old.png"), b"a").unwrap();
+        fs::write(root.join("a.png"), b"b").unwrap();
+        fs::create_dir_all(root.join("folder")).unwrap();
+        fs::write(root.join("folder/a.png"), b"c").unwrap();
+        let tasks = collect_tasks_to(std::slice::from_ref(&root), Some(&dst)).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().any(|t| t.out_file == dst.join("folder/a.png")));
+        let inputs = [root.join("a.png"), root.join("folder/a.png")];
+        let tasks = collect_tasks_to(&inputs, Some(&dst)).unwrap();
+        assert_ne!(tasks[0].out_file, tasks[1].out_file);
+        assert!(collect_tasks_to(&inputs, Some(&root)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn default_outputs_never_replace_another_input() {
+        let root = temp_root("protected");
+        let sub = root.join("enhanced");
+        fs::create_dir(&sub).unwrap();
+        let mut inputs = [
+            root.join("still.png"),
+            sub.join("still.png"),
+            sub.join("still (2).png"),
+            root.join("clip.mp4"),
+            sub.join("clip.mkv"),
+        ];
+        for path in &inputs {
+            fs::write(path, b"original").unwrap();
+        }
+        for _ in 0..2 {
+            let tasks = collect_tasks(&inputs);
+            assert_eq!(tasks.len(), inputs.len());
+            assert!(tasks.iter().all(|task| !inputs.contains(&task.out_file)));
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.out_file == sub.join("still (3).png"))
+            );
+            assert!(tasks.iter().any(|t| t.out_file == sub.join("clip (2).mkv")));
+            inputs.reverse();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn detects_kinds_by_extension() {
         assert_eq!(task_kind(Path::new("a/B.JPG")), Some(TaskKind::Photo));
         assert_eq!(task_kind(Path::new("ep.mkv")), Some(TaskKind::Video));
@@ -403,6 +576,23 @@ mod tests {
             out_file_for(Path::new(r"D:\Anime\photo.JPG"), TaskKind::Photo, dir),
             PathBuf::from(r"D:\Anime\enhanced\photo.jpg")
         );
+    }
+
+    #[test]
+    fn video_names_are_unique_even_when_selected_separately() {
+        let root = temp_root("collisions");
+        for file in ["clip.mkv", "clip.MP4", "clip (mp4).avi", "solo.mp4"] {
+            fs::write(root.join(file), b"x").unwrap();
+        }
+        let tasks = collect_tasks(std::slice::from_ref(&root));
+        let outputs: HashSet<_> = tasks.iter().map(|t| &t.out_file).collect();
+        assert_eq!(outputs.len(), 4);
+        assert!(outputs.contains(&root.join("enhanced/solo.mkv")));
+        for task in tasks {
+            let one = collect_tasks(&[task.input]);
+            assert_eq!(one[0].out_file, task.out_file);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -468,6 +658,33 @@ mod tests {
         assert!(s2.cancelled);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancellation_while_paused_does_not_start_the_next_task() {
+        let root = temp_root("pause");
+        let first = root.join("first.png");
+        let second = root.join("second.png");
+        fs::create_dir(root.join("enhanced")).unwrap();
+        for path in [&first, &second] {
+            fs::write(path, b"src").unwrap();
+            fs::write(
+                root.join("enhanced").join(path.file_name().unwrap()),
+                b"done",
+            )
+            .unwrap();
+        }
+        let ctrl = RunControl::new();
+        let tasks = collect_tasks(&[first, second]);
+        let summary = run_tasks(&tasks, &Settings::default(), &ctrl, &|event| {
+            if matches!(event, EngineEvent::TaskDone { idx: 0, .. }) {
+                ctrl.set_paused(true);
+                ctrl.cancel();
+            }
+        });
+        assert!(summary.cancelled);
+        assert_eq!(summary.skipped, 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

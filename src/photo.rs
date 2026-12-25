@@ -1,15 +1,16 @@
 //! Обработка фотографий: апскейл/реставрация, сохранение формата и метаданных.
 
 use crate::config::{
-    manga_entry_for_height, PhotoProfile, MODEL_ANIME6B, MODEL_X2PLUS, MODEL_X4PLUS,
+    MODEL_ANIME6B, MODEL_X2PLUS, MODEL_X4PLUS, PhotoProfile, manga_entry_for_height,
 };
 use crate::inference::ModelCache;
-use anyhow::{anyhow, bail, Context, Result};
+use crate::pipeline::RunControl;
+use anyhow::{Context, Result, anyhow, bail};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::tiff::TiffEncoder;
 use image::codecs::webp::WebPEncoder;
-use image::{ColorType, DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbImage};
+use image::{DynamicImage, ExtendedColorType, GrayImage, ImageEncoder, ImageFormat, RgbImage};
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
@@ -60,7 +61,7 @@ fn select_model(
             }
         }
         PhotoProfile::Graphics => {
-            // anime_6B умеет только ×4; для ×2 делаем ×4 и уменьшаем в 2 раза Lanczos.
+            // anime_6B умеет только ×4; для ×2 уменьшаем в линейном свете.
             Ok((MODEL_ANIME6B.to_string(), 4, requested_scale < 4))
         }
         PhotoProfile::Manga => {
@@ -86,16 +87,38 @@ pub fn process_photo(
     on_download: &mut dyn FnMut(&str, u64, Option<u64>),
     progress: &mut dyn FnMut(f32, &str),
 ) -> Result<PhotoOutcome> {
+    process_photo_controlled(
+        input,
+        out_file,
+        opts,
+        cache,
+        &RunControl::new(),
+        on_download,
+        progress,
+    )
+}
+
+pub(crate) fn process_photo_controlled(
+    input: &Path,
+    out_file: &Path,
+    opts: &PhotoOptions,
+    cache: &mut ModelCache,
+    ctrl: &RunControl,
+    on_download: &mut dyn FnMut(&str, u64, Option<u64>),
+    progress: &mut dyn FnMut(f32, &str),
+) -> Result<PhotoOutcome> {
     progress(0.01, "Чтение файла");
+    ctrl.checkpoint()?;
     let src_bytes = fs::read(input).with_context(|| format!("чтение {}", input.display()))?;
     let format = image::guess_format(&src_bytes)
         .with_context(|| format!("не удалось определить формат {}", input.display()))?;
     ensure_supported_format(format)?;
 
     progress(0.04, "Декодирование");
+    ctrl.checkpoint()?;
     let decoded = image::load_from_memory_with_format(&src_bytes, format)
         .with_context(|| format!("декодирование {}", input.display()))?;
-    let mut rgb: RgbImage = decoded.to_rgb8();
+    let (mut rgb, alpha) = split_alpha(decoded);
     let (w, h) = (rgb.width(), rgb.height());
     if w == 0 || h == 0 {
         bail!("пустое изображение");
@@ -110,10 +133,13 @@ pub fn process_photo(
         });
     }
 
-    let requested = opts.scale.clamp(2, 4);
+    let requested = opts.scale;
+    if !matches!(requested, 2 | 4) {
+        bail!("масштаб фото должен быть ×2 или ×4");
+    }
     let (model_file, model_scale, downscale) = select_model(opts.profile, requested, h)?;
-    let dst_w = w * requested;
-    let dst_h = h * requested;
+    let dst_w = w.checked_mul(requested).context("слишком большая ширина")?;
+    let dst_h = h.checked_mul(requested).context("слишком большая высота")?;
     let pixels = dst_w as u64 * dst_h as u64;
     if pixels > MAX_OUTPUT_PIXELS {
         bail!(
@@ -132,6 +158,7 @@ pub fn process_photo(
     };
 
     progress(0.08, "Подготовка модели");
+    ctrl.checkpoint()?;
     let download_detail = |done: u64, total: Option<u64>| -> String {
         match total {
             Some(t) if t > 0 => format!(
@@ -156,43 +183,73 @@ pub fn process_photo(
         progress(0.12, "Апскейл: обработка тайлов");
         let up_w = w * model_scale;
         let up_h = h * model_scale;
-        let upscaled = up
-            .upscale_rgb(rgb.as_raw(), w as usize, h as usize, up_w as usize, up_h as usize)
-            .context("апскейл изображения")?;
+        let half = downscale && up_w == dst_w * 2 && up_h == dst_h * 2;
+        let mut upscaled = Vec::new();
+        let mut last_percent = 0;
+        up.upscale_into(
+            rgb.as_raw(),
+            (w as usize, h as usize),
+            (up_w as usize, up_h as usize),
+            half,
+            &mut upscaled,
+            &mut |done, total| {
+                let percent = done * 100 / total;
+                if percent > last_percent {
+                    last_percent = percent;
+                    progress(
+                        0.12 + 0.8 * done as f32 / total as f32,
+                        &format!("Обработано тайлов: {done} из {total}"),
+                    );
+                }
+                ctrl.checkpoint()?;
+                Ok(())
+            },
+        )
+        .context("апскейл изображения")?;
+        drop(rgb);
         let device = up.device.label().to_string();
 
         progress(0.92, "Сохранение");
-        let final_rgb: Vec<u8> = if downscale {
-            if up_w == dst_w * 2 && up_h == dst_h * 2 {
-                // Турбо-путь ×4→×2: усреднение 2×2 в линейном свете (скринтон без муара).
-                crate::resize::downscale2x_linear(&upscaled, up_w, up_h)
-            } else {
-                let big = RgbImage::from_raw(up_w, up_h, upscaled)
-                    .ok_or_else(|| anyhow!("ошибка сборки изображения после апскейла"))?;
-                let small =
-                    image::imageops::resize(&big, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
-                small.into_raw()
-            }
+        ctrl.checkpoint()?;
+        let final_rgb: Vec<u8> = if downscale && !half {
+            let big = RgbImage::from_raw(up_w, up_h, upscaled)
+                .ok_or_else(|| anyhow!("ошибка сборки изображения после апскейла"))?;
+            let small =
+                image::imageops::resize(&big, dst_w, dst_h, image::imageops::FilterType::Lanczos3);
+            small.into_raw()
         } else {
             upscaled
         };
 
-        let encoded = encode_image(&final_rgb, dst_w, dst_h, format)?;
+        let encoded = encode_image(final_rgb, alpha, dst_w, dst_h, format)?;
         let encoded = if format == ImageFormat::Jpeg {
             preserve_jpeg_metadata(&src_bytes, encoded)
         } else {
             encoded
         };
 
+        ctrl.checkpoint()?;
         if let Some(parent) = out_file.parent() {
             fs::create_dir_all(parent).with_context(|| format!("создание {}", parent.display()))?;
         }
         let tmp = out_file.with_extension(format!(
             "{}.part",
-            out_file.extension().and_then(|e| e.to_str()).unwrap_or("img")
+            out_file
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("img")
         ));
-        fs::write(&tmp, &encoded).with_context(|| format!("запись {}", tmp.display()))?;
-        fs::rename(&tmp, out_file).with_context(|| format!("переименование в {}", out_file.display()))?;
+        crate::resources::check_space(out_file, encoded.len() as u64)?;
+        let result = (|| -> Result<()> {
+            fs::write(&tmp, &encoded).with_context(|| format!("запись {}", tmp.display()))?;
+            ctrl.checkpoint()?;
+            fs::rename(&tmp, out_file)
+                .with_context(|| format!("переименование в {}", out_file.display()))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
 
         progress(1.0, "Готово");
         Ok(PhotoOutcome {
@@ -218,9 +275,44 @@ fn ensure_supported_format(format: ImageFormat) -> Result<()> {
     }
 }
 
-fn encode_image(rgb: &[u8], w: u32, h: u32, format: ImageFormat) -> Result<Vec<u8>> {
+fn split_alpha(decoded: DynamicImage) -> (RgbImage, Option<GrayImage>) {
+    if !decoded.color().has_alpha() {
+        return (decoded.into_rgb8(), None);
+    }
+    let rgba = decoded.into_rgba8();
+    let alpha = GrayImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        image::Luma([rgba.get_pixel(x, y)[3]])
+    });
+    (DynamicImage::ImageRgba8(rgba).into_rgb8(), Some(alpha))
+}
+
+fn encode_image(
+    mut pixels: Vec<u8>,
+    alpha: Option<GrayImage>,
+    w: u32,
+    h: u32,
+    format: ImageFormat,
+) -> Result<Vec<u8>> {
     let mut buf: Vec<u8> = Vec::new();
-    let color = ExtendedColorType::Rgb8;
+    let color = if let Some(alpha) = alpha {
+        // Маска не проходит через нейросеть. Линейная интерполяция без ореолов.
+        let mask = image::imageops::resize(&alpha, w, h, image::imageops::FilterType::Triangle);
+        let mask = mask.into_raw();
+        anyhow::ensure!(
+            pixels.len() == mask.len() * 3,
+            "размер маски не совпадает с RGB"
+        );
+        pixels.resize(mask.len() * 4, 0);
+        // Идём с конца, чтобы переиспользовать буфер RGB.
+        for (i, a) in mask.into_iter().enumerate().rev() {
+            pixels.copy_within(i * 3..i * 3 + 3, i * 4);
+            pixels[i * 4 + 3] = a;
+        }
+        ExtendedColorType::Rgba8
+    } else {
+        ExtendedColorType::Rgb8
+    };
+    let rgb = pixels.as_slice();
     match format {
         ImageFormat::Jpeg => {
             let enc = JpegEncoder::new_with_quality(&mut buf, 93);
@@ -229,24 +321,25 @@ fn encode_image(rgb: &[u8], w: u32, h: u32, format: ImageFormat) -> Result<Vec<u
         }
         ImageFormat::Png => {
             let enc = PngEncoder::new(&mut buf);
-            enc.write_image(rgb, w, h, color).context("кодирование PNG")?;
+            enc.write_image(rgb, w, h, color)
+                .context("кодирование PNG")?;
         }
         ImageFormat::WebP => {
             // В `image` 0.25 WebP-энкодер только lossless — зато без потерь качества.
             let enc = WebPEncoder::new_lossless(&mut buf);
-            enc.write_image(rgb, w, h, color).context("кодирование WebP")?;
+            enc.write_image(rgb, w, h, color)
+                .context("кодирование WebP")?;
         }
         ImageFormat::Bmp => {
-            let img = RgbImage::from_raw(w, h, rgb.to_vec())
-                .ok_or_else(|| anyhow!("ошибка сборки BMP"))?;
-            DynamicImage::ImageRgb8(img)
-                .write_to(&mut Cursor::new(&mut buf), ImageFormat::Bmp)
+            image::codecs::bmp::BmpEncoder::new(&mut buf)
+                .write_image(rgb, w, h, color)
                 .context("кодирование BMP")?;
         }
         ImageFormat::Tiff => {
             let mut cur = Cursor::new(Vec::new());
             let enc = TiffEncoder::new(&mut cur);
-            enc.write_image(rgb, w, h, color).context("кодирование TIFF")?;
+            enc.write_image(rgb, w, h, color)
+                .context("кодирование TIFF")?;
             buf = cur.into_inner();
         }
         other => bail!("формат {other:?} не поддерживается для сохранения"),
@@ -284,6 +377,36 @@ fn preserve_jpeg_metadata(src: &[u8], out: Vec<u8>) -> Vec<u8> {
     }
 }
 
-// Подавляем предупреждение о неиспользуемом импорте при сборке под Windows.
-#[allow(dead_code)]
-fn _color_type_marker(_: ColorType) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_survives_resize_and_encoding() {
+        let mut src = image::RgbaImage::new(3, 1);
+        src.put_pixel(1, 0, image::Rgba([1, 2, 3, 128]));
+        src.put_pixel(2, 0, image::Rgba([4, 5, 6, 255]));
+        let (rgb, alpha) = split_alpha(DynamicImage::ImageRgba8(src));
+        assert_eq!(rgb.get_pixel(1, 0).0, [1, 2, 3]);
+        for format in [
+            ImageFormat::Png,
+            ImageFormat::WebP,
+            ImageFormat::Tiff,
+            ImageFormat::Bmp,
+        ] {
+            let data = encode_image([5, 6, 7].repeat(12), alpha.clone(), 6, 2, format).unwrap();
+            let out = image::load_from_memory(&data).unwrap().into_rgba8();
+            assert_eq!(out.get_pixel(0, 0)[3], 0, "{format:?}");
+            assert_eq!(out.get_pixel(5, 1).0, [5, 6, 7, 255]);
+            assert!((1..128).contains(&out.get_pixel(2, 0)[3]));
+        }
+    }
+
+    #[test]
+    fn rgb_stays_rgb() {
+        let (rgb, alpha) = split_alpha(DynamicImage::new_rgb8(2, 1));
+        assert!(alpha.is_none());
+        let data = encode_image(rgb.into_raw(), alpha, 2, 1, ImageFormat::Png).unwrap();
+        assert!(!image::load_from_memory(&data).unwrap().color().has_alpha());
+    }
+}

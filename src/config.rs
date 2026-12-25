@@ -36,7 +36,6 @@ impl PhotoProfile {
     pub fn all() -> [Self; 3] {
         [Self::Photo, Self::Graphics, Self::Manga]
     }
-
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
@@ -74,9 +73,9 @@ pub enum VideoQuality {
 impl VideoQuality {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Fast => "Быстро (x265 fast, CRF 20)",
-            Self::Balanced => "Баланс (x265 medium, CRF 19)",
-            Self::Max => "Максимум (x265 slow, CRF 18)",
+            Self::Fast => "Быстро",
+            Self::Balanced => "Баланс",
+            Self::Max => "Максимум",
         }
     }
     pub fn preset(self) -> &'static str {
@@ -129,6 +128,33 @@ impl VideoTarget {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimeModel {
+    #[default]
+    Video,
+    Detail,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Cleanup {
+    #[default]
+    Auto,
+    Off,
+    Light,
+    Compressed,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimeOptions {
+    pub model: AnimeModel,
+    pub cleanup: Cleanup,
+    pub deflicker: u8,
+    pub sharpness: u8,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -136,7 +162,9 @@ pub struct Settings {
     /// Желаемый масштаб для фото: 2 или 4.
     pub photo_scale: u32,
     pub video_profile: VideoProfile,
+    pub anime: AnimeOptions,
     pub video_quality: VideoQuality,
+    pub encoder: crate::encoder::Encoder,
     /// Целевое разрешение видео: ×2 или фиксированная высота (1080/1440/2160).
     pub video_target: VideoTarget,
     /// Опциональное восстановление лиц (GFPGAN) — задел на будущее.
@@ -155,7 +183,9 @@ impl Default for Settings {
             photo_profile: PhotoProfile::Photo,
             photo_scale: 2,
             video_profile: VideoProfile::AnimeOld,
+            anime: AnimeOptions::default(),
             video_quality: VideoQuality::Balanced,
+            encoder: crate::encoder::Encoder::Auto,
             video_target: VideoTarget::X2,
             face_restore: false,
             overwrite: false,
@@ -181,7 +211,9 @@ impl Settings {
                     s
                 }
                 Err(e) => {
-                    log::warn!("Не удалось разобрать настройки: {e}. Использую значения по умолчанию.");
+                    log::warn!(
+                        "Не удалось разобрать настройки: {e}. Использую значения по умолчанию."
+                    );
                     Self::default()
                 }
             },
@@ -211,7 +243,11 @@ pub fn models_dir() -> PathBuf {
 }
 
 pub fn work_dir() -> PathBuf {
-    cache_dir().join("work")
+    std::env::var_os("IE_WORK_DIR")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .and_then(|path| std::path::absolute(path).ok())
+        .unwrap_or_else(|| cache_dir().join("work"))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -306,16 +342,43 @@ mod tests {
 
     #[test]
     fn settings_roundtrip_toml() {
-        let mut s = Settings::default();
-        s.photo_profile = PhotoProfile::Manga;
-        s.photo_scale = 4;
-        s.video_profile = VideoProfile::LiveAction;
-        s.video_quality = VideoQuality::Max;
+        let s = Settings {
+            photo_profile: PhotoProfile::Manga,
+            photo_scale: 4,
+            video_profile: VideoProfile::LiveAction,
+            video_quality: VideoQuality::Max,
+            anime: AnimeOptions {
+                model: AnimeModel::Detail,
+                deflicker: 70,
+                sharpness: 15,
+                cleanup: Cleanup::Compressed,
+            },
+            encoder: crate::encoder::Encoder::Nvenc,
+            ..Settings::default()
+        };
         let text = toml::to_string(&s).unwrap();
         let back: Settings = toml::from_str(&text).unwrap();
         assert_eq!(back.photo_profile, PhotoProfile::Manga);
         assert_eq!(back.photo_scale, 4);
         assert_eq!(back.video_profile, VideoProfile::LiveAction);
         assert_eq!(back.video_quality, VideoQuality::Max);
+        assert_eq!(back.anime, s.anime);
+        assert_eq!(
+            crate::video::VideoOptions::from(&back).anime,
+            AnimeOptions::default()
+        );
+        assert_eq!(back.encoder, crate::encoder::Encoder::Nvenc);
+    }
+
+    #[test]
+    fn existing_settings_default_to_auto_encoder() {
+        let old: Settings = toml::from_str("photo_scale = 4\nforce_cpu = true").unwrap();
+        assert_eq!(old.encoder, crate::encoder::Encoder::Auto);
+        assert_eq!(old.anime, AnimeOptions::default());
+        assert_eq!(old.photo_scale, 4);
+        assert_eq!(
+            crate::video::VideoOptions::from(&old).encoder,
+            crate::encoder::Encoder::X265
+        );
     }
 }

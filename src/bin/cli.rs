@@ -1,9 +1,12 @@
 //! Консольный интерфейс ImageEnhancer: обработка файлов/папок, диагностика, загрузка моделей.
 
 use clap::{Parser, Subcommand};
-use image_enhancer::config::{PhotoProfile, Settings, VideoProfile, VideoQuality, VideoTarget};
+use image_enhancer::config::{
+    AnimeModel, Cleanup, PhotoProfile, Settings, VideoProfile, VideoQuality, VideoTarget,
+};
+use image_enhancer::encoder::Encoder;
 use image_enhancer::models;
-use image_enhancer::pipeline::{collect_tasks, run_tasks, EngineEvent, RunControl, TaskKind};
+use image_enhancer::pipeline::{EngineEvent, RunControl, TaskKind, collect_tasks_to, run_tasks};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -42,6 +45,11 @@ enum Cmd {
         /// Целевое разрешение видео: x2, 1080p, 1440p, 4k (высота 2160 с сохранением пропорций)
         #[arg(long, value_enum)]
         video_target: Option<VideoTarget>,
+        /// Кодер HEVC. Авто проверяет NVENC, AMF, QSV и при необходимости выбирает x265.
+        #[arg(long, value_enum)]
+        encoder: Option<Encoder>,
+        #[command(flatten)]
+        sample: SampleArgs,
         /// Размер тайла апскейлера (входные пиксели; 0 — автоподбор под размер кадра)
         #[arg(long)]
         tile: Option<u32>,
@@ -65,6 +73,34 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args)]
+struct SampleArgs {
+    /// Модель аниме, video — AnimeVideoV3, detail — Anime 6B
+    #[arg(long, value_enum)]
+    anime_model: Option<AnimeModel>,
+    /// Очистка перед апскейлом аниме, compressed смягчает блоки сжатия
+    #[arg(long, value_enum)]
+    cleanup: Option<Cleanup>,
+    /// Сила подавления мерцания аниме от 0 до 100
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    deflicker: Option<u8>,
+    /// Резкость контуров аниме от 0 до 100
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    sharpness: Option<u8>,
+    /// Папка результатов с сохранением вложенных папок
+    #[arg(long, conflicts_with_all = ["preview", "benchmark"])]
+    output_dir: Option<PathBuf>,
+    /// Сохранить один обработанный кадр в новый PNG
+    #[arg(long, conflicts_with_all = ["benchmark", "dry_run"])]
+    preview: Option<PathBuf>,
+    /// Измерить скорость на 2–600 кадрах без сохранения видео
+    #[arg(long, conflicts_with = "dry_run", value_parser = clap::value_parser!(u32).range(2..=600))]
+    benchmark: Option<u32>,
+    /// Начальная позиция пробы в секундах
+    #[arg(long, value_name = "SECONDS")]
+    at: Option<f64>,
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let cli = Cli::parse();
@@ -76,6 +112,8 @@ fn main() {
             video_profile,
             video_quality,
             video_target,
+            encoder,
+            sample,
             tile,
             overwrite,
             cpu,
@@ -87,6 +125,8 @@ fn main() {
             video_profile,
             video_quality,
             video_target,
+            encoder,
+            sample,
             tile,
             overwrite,
             cpu,
@@ -106,12 +146,26 @@ fn cmd_enhance(
     video_profile: Option<VideoProfile>,
     video_quality: Option<VideoQuality>,
     video_target: Option<VideoTarget>,
+    encoder: Option<Encoder>,
+    sample: SampleArgs,
     tile: Option<u32>,
     overwrite: bool,
     cpu: bool,
     dry_run: bool,
 ) -> i32 {
     let mut settings = Settings::load();
+    if let Some(model) = sample.anime_model {
+        settings.anime.model = model;
+    }
+    if let Some(cleanup) = sample.cleanup {
+        settings.anime.cleanup = cleanup;
+    }
+    if let Some(strength) = sample.deflicker {
+        settings.anime.deflicker = strength;
+    }
+    if let Some(strength) = sample.sharpness {
+        settings.anime.sharpness = strength;
+    }
     if let Some(v) = photo_profile {
         settings.photo_profile = v;
     }
@@ -134,16 +188,47 @@ fn cmd_enhance(
     if let Some(v) = tile {
         settings.tile = if v == 0 { 0 } else { v.clamp(64, 1024) };
     }
-    if overwrite {
-        settings.overwrite = true;
-    }
+    // Сохранённая галочка GUI не должна разрешать перезапись из скрипта.
+    settings.overwrite = overwrite;
     if cpu {
         settings.force_cpu = true;
     }
 
-    let tasks = collect_tasks(&paths);
+    if let Some(value) = encoder {
+        if settings.force_cpu && !matches!(value, Encoder::Auto | Encoder::X265) {
+            eprintln!("Аппаратный кодер несовместим с режимом CPU");
+            return 2;
+        }
+        settings.encoder = value;
+    }
+    let tasks = match collect_tasks_to(&paths, sample.output_dir.as_deref()) {
+        Ok(tasks) => tasks,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    if sample.preview.is_some() || sample.benchmark.is_some() {
+        if tasks.len() != 1 || tasks[0].kind != TaskKind::Video {
+            eprintln!("Для пробы выберите одно видео");
+            return 2;
+        }
+        return match run_sample(&tasks[0].input, &settings, sample) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e:#}");
+                1
+            }
+        };
+    }
+    if sample.at.is_some() {
+        eprintln!("--at требует --preview или --benchmark");
+        return 2;
+    }
     if tasks.is_empty() {
-        eprintln!("Не найдено подходящих файлов (фото: jpg/png/webp/bmp/tif, видео: mp4/mkv/avi/mov/...).");
+        eprintln!(
+            "Не найдено подходящих файлов (фото: jpg/png/webp/bmp/tif, видео: mp4/mkv/avi/mov/...)."
+        );
         return 2;
     }
 
@@ -184,11 +269,9 @@ fn cmd_enhance(
             if prev == u64::MAX || mb >= prev + 8 {
                 map.insert(idx, mb);
                 match total {
-                    Some(t) if t > 0 => println!(
-                        "  загрузка модели {file}: {} из {} МБ",
-                        mb,
-                        t / 1_048_576
-                    ),
+                    Some(t) if t > 0 => {
+                        println!("  загрузка модели {file}: {} из {} МБ", mb, t / 1_048_576)
+                    }
                     _ => println!("  загрузка модели {file}: {mb} МБ"),
                 }
             }
@@ -235,7 +318,11 @@ fn cmd_enhance(
         summary.done,
         summary.skipped,
         summary.failed,
-        if summary.cancelled { ", отменено" } else { "" },
+        if summary.cancelled {
+            ", отменено"
+        } else {
+            ""
+        },
         format_duration(elapsed)
     );
     if summary.failed > 0 || summary.cancelled {
@@ -256,7 +343,40 @@ fn format_duration(d: std::time::Duration) -> String {
     }
 }
 
+fn run_sample(
+    input: &std::path::Path,
+    settings: &Settings,
+    args: SampleArgs,
+) -> anyhow::Result<()> {
+    if let Some(path) = &args.preview {
+        anyhow::ensure!(
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")),
+            "Для предпросмотра нужен путь с расширением .png"
+        );
+        anyhow::ensure!(!path.exists(), "Файл уже существует: {}", path.display());
+    }
+    let result = image_enhancer::video::sample_video(
+        input,
+        settings,
+        args.at.unwrap_or(0.0),
+        args.benchmark.unwrap_or(1) as usize,
+        &RunControl::new(),
+        &mut |_, text| eprintln!("{text}"),
+    )?;
+    if let (Some(img), Some(path)) = (result.image, args.preview) {
+        let mut file = std::fs::File::create_new(&path)?;
+        img.write_to(&mut file, image::ImageFormat::Png)?;
+        println!("{}", path.display());
+    }
+    println!("{}", result.summary);
+    Ok(())
+}
+
 fn cmd_doctor() -> i32 {
+    if let Some(gpu) = image_enhancer::resources::gpu_status() {
+        println!("{gpu}");
+    }
     println!("ImageEnhancer — диагностика\n");
     println!("ОС: {}", std::env::consts::OS);
     println!("Кэш: {}", image_enhancer::config::cache_dir().display());

@@ -1,24 +1,31 @@
-param([string]$Version = "0.1.0")
+param([string]$Version)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-cargo build --release
+cargo build --release --locked
+if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
+$builtVersion = (& .\target\release\ImageEnhancerCLI.exe --version) -replace '^ImageEnhancerCLI ', ''
+if ($LASTEXITCODE -ne 0 -or $builtVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Cannot identify the built version"
+}
+if ($Version -and $Version -ne $builtVersion) { throw "Expected $Version, built $builtVersion" }
+$Version = $builtVersion
 
 $name = "ImageEnhancer-v$Version-win64"
 $dist = Join-Path $root "dist\$name"
-if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-Copy-Item target\release\ImageEnhancer.exe $dist
-Copy-Item target\release\ImageEnhancerCLI.exe $dist
-Copy-Item target\release\onnxruntime.dll $dist
-Copy-Item target\release\onnxruntime_providers_shared.dll $dist
-Copy-Item target\release\DirectML.dll $dist
-Copy-Item README.md $dist
-Copy-Item runtime\ONNXRUNTIME_LICENSE.txt $dist
+$files = Copy-Item -PassThru -Destination $dist -LiteralPath @(
+    'target\release\ImageEnhancer.exe',
+    'target\release\ImageEnhancerCLI.exe',
+    'runtime\onnxruntime.dll',
+    'runtime\onnxruntime_providers_shared.dll',
+    'runtime\DirectML.dll',
+    'README.md',
+    'runtime\ONNXRUNTIME_LICENSE.txt'
+)
 
 $zip = Join-Path $root "dist\$name.zip"
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path "$dist\*" -DestinationPath $zip
+Compress-Archive -LiteralPath $files.FullName -DestinationPath $zip -Force
 Write-Host "OK: $zip ($([math]::Round((Get-Item $zip).Length/1MB,1)) MB)"

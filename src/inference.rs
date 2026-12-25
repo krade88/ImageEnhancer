@@ -8,14 +8,14 @@
 //! имеют фиксированный размер T×T (края добираются повтором крайних пикселей) — это
 //! заметно быстрее варианта с тайлами переменного размера.
 
-use crate::config::manifest_entry;
+use crate::config::{MODEL_X2PLUS, manifest_entry};
 use crate::models::ensure_model;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
-use ort::ep;
 use ort::environment::Environment;
+use ort::ep;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -46,21 +46,34 @@ fn find_runtime_dll() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("onnxruntime.dll");
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("onnxruntime.dll");
+        if p.exists() {
+            return Some(p);
+        }
+        if let Some(up) = dir.parent() {
+            let p = up.join("onnxruntime.dll");
             if p.exists() {
                 return Some(p);
             }
-            if let Some(up) = dir.parent() {
-                let p = up.join("onnxruntime.dll");
-                if p.exists() {
-                    return Some(p);
-                }
+        }
+        // Cargo также размещает тесты в <профиль>/build/image_enhancer/<hash>/out.
+        if dir.ends_with("out")
+            && let Some(package) = dir.ancestors().nth(2)
+            && package.ends_with("build/image_enhancer")
+            && let Some(profile) = package.ancestors().nth(2)
+        {
+            let dll = profile.join("onnxruntime.dll");
+            if dll.is_file() {
+                return Some(dll);
             }
         }
     }
-    let p = crate::config::cache_dir().join("runtime").join("onnxruntime.dll");
+    let p = crate::config::cache_dir()
+        .join("runtime")
+        .join("onnxruntime.dll");
     if p.exists() {
         return Some(p);
     }
@@ -134,7 +147,10 @@ fn try_build_session(
 
 /// Один загруженный апскейлер (модель + сессия ONNX Runtime).
 pub struct Upscaler {
-    session: Session,
+    session: Option<Session>,
+    input16: Vec<f16>,
+    input32: Vec<f32>,
+    core_rgb: Vec<u8>,
     pub scale: u32,
     pub tile: u32,
     pub overlap: u32,
@@ -142,6 +158,34 @@ pub struct Upscaler {
     pub model_file: String,
     /// Модель принимает/возвращает float16 (например, MangaJaNai).
     pub fp16: bool,
+}
+
+fn model_tile(model: &str, tile: u32) -> u32 {
+    let tile = tile.clamp(64, 1024);
+    // PixelUnshuffle в x2plus требует чётных высоты и ширины.
+    if model == MODEL_X2PLUS {
+        tile.next_multiple_of(2)
+    } else {
+        tile
+    }
+}
+
+fn retry_tile(tile: u32, message: &str) -> Option<u32> {
+    let message = message.to_ascii_lowercase();
+    let oom = [
+        "out of memory",
+        "outofmemory",
+        "out_of_memory",
+        "0x8007000e",
+        "8007000e",
+        "failed to allocate",
+        "not enough memory",
+        "bad_alloc",
+        "недостаточно памяти",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle));
+    (oom && tile > 64).then(|| (tile / 2 / 16 * 16).max(64))
 }
 
 impl Upscaler {
@@ -154,7 +198,7 @@ impl Upscaler {
             );
         }
         let env = env()?;
-        let tile = tile.clamp(64, 1024);
+        let tile = model_tile(model_file, tile);
         let overlap = 16u32.min(tile / 4);
         if tile <= 2 * overlap {
             bail!("слишком маленький тайл: {tile}");
@@ -176,6 +220,10 @@ impl Upscaler {
                     session = Some(s);
                 }
                 Err(e) => {
+                    if let Some(smaller) = retry_tile(tile, &e.to_string()) {
+                        log::warn!("Мало памяти DirectML, тайл {tile} -> {smaller}");
+                        return Self::load(model_file, scale, smaller, true);
+                    }
                     log::warn!(
                         "Не удалось создать GPU-сессию DirectML для {model_file}: {e}. Откат на CPU."
                     );
@@ -191,7 +239,10 @@ impl Upscaler {
         };
 
         Ok(Self {
-            session,
+            session: Some(session),
+            input16: Vec::new(),
+            input32: Vec::new(),
+            core_rgb: Vec::new(),
             scale,
             tile,
             overlap,
@@ -211,6 +262,52 @@ impl Upscaler {
         out_w: usize,
         out_h: usize,
     ) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.upscale_into(rgb, (w, h), (out_w, out_h), false, &mut out, &mut |_, _| {
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    pub(crate) fn upscale_into(
+        &mut self,
+        rgb: &[u8],
+        (w, h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        half: bool,
+        out: &mut Vec<u8>,
+        before_tile: &mut dyn FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        loop {
+            let Err(error) = self.try_frame(rgb, (w, h), (out_w, out_h), half, out, before_tile)
+            else {
+                return Ok(());
+            };
+            let Some(smaller) = retry_tile(self.tile, &format!("{error:#}"))
+                .filter(|_| self.device == Device::DirectMl)
+            else {
+                return Err(error);
+            };
+            log::warn!(
+                "Мало памяти DirectML, повтор кадра с тайлом {} вместо {}",
+                smaller,
+                self.tile
+            );
+            self.session.take();
+            *self = Self::load(&self.model_file, self.scale, smaller, true)?;
+        }
+    }
+
+    fn try_frame(
+        &mut self,
+        rgb: &[u8],
+        (w, h): (usize, usize),
+        (out_w, out_h): (usize, usize),
+        half: bool,
+        out: &mut Vec<u8>,
+        before_tile: &mut dyn FnMut(usize, usize) -> Result<()>,
+    ) -> Result<()> {
+        let session = self.session.as_mut().context("сессия модели выгружена")?;
         if rgb.len() < w * h * 3 {
             bail!(
                 "буфер изображения меньше ожидаемого ({}, нужно {})",
@@ -232,12 +329,30 @@ impl Upscaler {
         let plane_tile = t * t;
         let plane_out = th * tw;
 
-        let mut out = vec![0u8; out_w * out_h * 3];
-        let mut input32 = vec![0f32; 3 * plane_tile];
-        let mut input16 = vec![f16::ZERO; 3 * plane_tile];
+        anyhow::ensure!(
+            out_w <= w * scale && out_h <= h * scale,
+            "размер превышает выход модели"
+        );
+        // Границы ядер кратны масштабу модели. Блоки 2×2 не пересекают швы.
+        if half {
+            anyhow::ensure!(
+                (out_w | out_h | scale) & 1 == 0,
+                "нечётный размер при уменьшении"
+            );
+        }
+        let divisor = if half { 2 } else { 1 };
+        out.resize((out_w / divisor) * (out_h / divisor) * 3, 0);
+        let input32 = &mut self.input32;
+        let input16 = &mut self.input16;
+        if self.fp16 {
+            input16.resize(3 * plane_tile, f16::ZERO);
+        } else {
+            input32.resize(3 * plane_tile, 0.0);
+        }
 
         for ky in 0..ny {
             for kx in 0..nx {
+                before_tile(ky * nx + kx, nx * ny)?;
                 let px0 = kx * s;
                 let py0 = ky * s;
 
@@ -278,17 +393,17 @@ impl Upscaler {
                     }
                 }
 
-                let shape = vec![1i64, 3, t as i64, t as i64];
+                let shape = [1, 3, t, t];
                 let outputs = if self.fp16 {
-                    let tensor = Tensor::from_array((shape, input16.clone()))
+                    let tensor = TensorRef::from_array_view((shape, input16.as_slice()))
                         .context("создание входного тензора (f16)")?;
-                    self.session
+                    session
                         .run(ort::inputs!["input" => tensor])
                         .with_context(|| format!("инференс модели {}", self.model_file))?
                 } else {
-                    let tensor = Tensor::from_array((shape, input32.clone()))
+                    let tensor = TensorRef::from_array_view((shape, input32.as_slice()))
                         .context("создание входного тензора")?;
-                    self.session
+                    session
                         .run(ort::inputs!["input" => tensor])
                         .with_context(|| format!("инференс модели {}", self.model_file))?
                 };
@@ -303,6 +418,12 @@ impl Upscaler {
                 }
                 let copy_w = core.min(out_w - dst_x);
                 let copy_h = core.min(out_h - dst_y);
+                let (buffer, stride, x, y) = if half {
+                    self.core_rgb.resize(copy_w * copy_h * 3, 0);
+                    (&mut self.core_rgb, copy_w, 0, 0)
+                } else {
+                    (&mut *out, out_w, dst_x, dst_y)
+                };
                 // Пишем напрямую из fp16/fp32, без промежуточного Vec<f32> на весь тайл.
                 if self.fp16 {
                     let (_shape, d) = outputs[0]
@@ -318,8 +439,7 @@ impl Upscaler {
                         );
                     }
                     copy_core_f16(
-                        &mut out, out_w, dst_x, dst_y, copy_w, copy_h, src_off, src_off, tw,
-                        plane_out, d,
+                        buffer, stride, x, y, copy_w, copy_h, src_off, src_off, tw, plane_out, d,
                     );
                 } else {
                     let (_shape, d) = outputs[0]
@@ -335,14 +455,23 @@ impl Upscaler {
                         );
                     }
                     copy_core_f32(
-                        &mut out, out_w, dst_x, dst_y, copy_w, copy_h, src_off, src_off, tw,
-                        plane_out, d,
+                        buffer, stride, x, y, copy_w, copy_h, src_off, src_off, tw, plane_out, d,
+                    );
+                }
+                if half {
+                    let start = (dst_y / 2 * (out_w / 2) + dst_x / 2) * 3;
+                    crate::resize::downscale_region(
+                        &self.core_rgb,
+                        copy_w,
+                        copy_h,
+                        &mut out[start..],
+                        out_w / 2,
                     );
                 }
             }
         }
 
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -435,7 +564,7 @@ fn copy_core_f16(
 
 /// Сколько сессий (модель+тайл) держать в памяти одновременно.
 /// Ограничение защищает VRAM при пакетной обработке разноразмерных файлов.
-const MAX_CACHED_SESSIONS: usize = 4;
+const MAX_CACHED_SESSIONS: usize = 2;
 
 /// Кэш загруженных сессий (ключ — модель + размер тайла) в рамках одного запуска.
 pub struct ModelCache {
@@ -461,7 +590,12 @@ impl ModelCache {
         tile: u32,
         on_download: &mut dyn FnMut(&str, u64, Option<u64>),
     ) -> Result<&mut Upscaler> {
+        let tile = model_tile(model_file, tile);
         let key = (model_file.to_string(), tile);
+        if self.loaded.get(&key).is_some_and(|up| up.session.is_none()) {
+            self.loaded.remove(&key);
+            self.order.retain(|k| k != &key);
+        }
         if let Some(pos) = self.order.iter().position(|k| k == &key) {
             let k = self.order.remove(pos);
             self.order.push(k);
@@ -472,6 +606,11 @@ impl ModelCache {
             ensure_model(model_file, &mut |done, total| {
                 on_download(model_file, done, total)
             })?;
+            // Освобождаем VRAM до создания новой сессии.
+            while self.order.len() >= MAX_CACHED_SESSIONS {
+                let old = self.order.remove(0);
+                self.loaded.remove(&old);
+            }
             let up = Upscaler::load(model_file, scale, tile, self.use_gpu)?;
             log::info!(
                 "Модель {} загружена: устройство {}, масштаб ×{}, тайл {}, {}",
@@ -481,10 +620,6 @@ impl ModelCache {
                 up.tile,
                 if up.fp16 { "fp16" } else { "fp32" }
             );
-            while self.order.len() >= MAX_CACHED_SESSIONS {
-                let old = self.order.remove(0);
-                self.loaded.remove(&old);
-            }
             self.loaded.insert(key.clone(), up);
             self.order.push(key.clone());
         }
@@ -499,6 +634,23 @@ impl ModelCache {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tile_alignment_depends_on_model() {
+        assert_eq!(model_tile(MODEL_X2PLUS, 127), 128);
+        assert_eq!(model_tile(MODEL_X2PLUS, 1023), 1024);
+        assert_eq!(model_tile(MODEL_X2PLUS, 1025), 1024);
+        assert_eq!(model_tile(MODEL_X2PLUS, 1), 64);
+        assert_eq!(model_tile(crate::config::MODEL_X4PLUS, 127), 127);
+    }
+
+    #[test]
+    fn gpu_oom_reduces_tile_but_not_unrelated_errors() {
+        assert_eq!(retry_tile(512, "DML: 0x8007000E"), Some(256));
+        assert_eq!(retry_tile(96, "Failed to allocate memory"), Some(64));
+        assert_eq!(retry_tile(64, "out of memory"), None);
+        assert_eq!(retry_tile(256, "invalid dimensions"), None);
+    }
+
     fn area(w: u32, h: u32, t: u32) -> u64 {
         let s = (t - 32) as u64;
         (w as u64).div_ceil(s) * (h as u64).div_ceil(s) * (t as u64) * (t as u64)
@@ -506,9 +658,16 @@ mod tests {
 
     #[test]
     fn optimal_tile_minimizes_padded_area() {
-        for (w, h) in [(836, 1200), (764, 1200), (1920, 1080), (640, 480), (1280, 720), (320, 240)] {
+        for (w, h) in [
+            (836, 1200),
+            (764, 1200),
+            (1920, 1080),
+            (640, 480),
+            (1280, 720),
+            (320, 240),
+        ] {
             let t = optimal_tile(w, h);
-            assert!(t >= 160 && t <= 512 && t % 32 == 0, "tile {t}");
+            assert!((160..=512).contains(&t) && t.is_multiple_of(32), "tile {t}");
             let a = area(w, h, t);
             let a320 = area(w, h, 320);
             assert!(a <= a320, "{w}x{h}: tile {t} area {a} > 320 area {a320}");

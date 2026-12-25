@@ -50,17 +50,22 @@ fn to_srgb8(linear: f32, lut: &[u8; 65536]) -> u8 {
 /// в линейном свете. `w` и `h` должны быть чётными.
 pub fn downscale2x_linear(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
     let (w, h) = (w as usize, h as usize);
-    debug_assert!(w % 2 == 0 && h % 2 == 0);
+    let mut out = vec![0; (w / 2) * (h / 2) * 3];
+    downscale_region(rgb, w, h, &mut out, w / 2);
+    out
+}
+
+pub(crate) fn downscale_region(rgb: &[u8], w: usize, h: usize, out: &mut [u8], stride: usize) {
+    debug_assert!(w.is_multiple_of(2) && h.is_multiple_of(2));
     let ow = w / 2;
     let oh = h / 2;
     let s = srgb_to_linear_lut();
     let l = linear_to_srgb_lut();
-    let mut out = vec![0u8; ow * oh * 3];
 
     for y in 0..oh {
         let row0 = &rgb[(2 * y) * w * 3..(2 * y + 1) * w * 3];
         let row1 = &rgb[(2 * y + 1) * w * 3..(2 * y + 2) * w * 3];
-        let out_row = &mut out[y * ow * 3..(y + 1) * ow * 3];
+        let out_row = &mut out[y * stride * 3..(y * stride + ow) * 3];
         for x in 0..ow {
             let a = 2 * x * 3;
             let b = a + 3;
@@ -74,12 +79,27 @@ pub fn downscale2x_linear(rgb: &[u8], w: u32, h: u32) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_tiles_match_full_resize() {
+        let rgb: Vec<u8> = (0..10 * 6 * 3).map(|i| (i * 37) as u8).collect();
+        let mut out = vec![0; 5 * 3 * 3];
+        for (x, width) in [(0, 6), (6, 4)] {
+            let tile: Vec<u8> = rgb
+                .as_chunks::<30>()
+                .0
+                .iter()
+                .flat_map(|row| row[x * 3..(x + width) * 3].iter().copied())
+                .collect();
+            downscale_region(&tile, width, 6, &mut out[x / 2 * 3..], 5);
+        }
+        assert_eq!(out, downscale2x_linear(&rgb, 10, 6));
+    }
 
     #[test]
     fn checkerboard_averages_in_linear_light() {
@@ -98,7 +118,11 @@ mod tests {
         for v in [0u8, 1, 64, 128, 200, 254, 255] {
             let img = [v; 4 * 3 * 4]; // 4×4 одного цвета
             let out = downscale2x_linear(&img, 4, 4);
-            assert!((out[0] as i32 - v as i32).abs() <= 1, "v={v} got {}", out[0]);
+            assert!(
+                (out[0] as i32 - v as i32).abs() <= 1,
+                "v={v} got {}",
+                out[0]
+            );
         }
     }
 
@@ -108,7 +132,7 @@ mod tests {
         let row = [255u8, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0];
         let img: Vec<u8> = row.iter().chain(row.iter()).copied().collect();
         let out = downscale2x_linear(&img, 4, 2);
-        assert_eq!(out.len(), 2 * 1 * 3);
+        assert_eq!(out.len(), 2 * 3);
         assert_eq!(&out[0..3], &[255, 255, 255]);
         assert_eq!(&out[3..6], &[0, 0, 0]);
     }

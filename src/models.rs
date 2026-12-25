@@ -1,7 +1,7 @@
 //! Скачивание и проверка моделей (ONNX-веса в GitHub Releases).
 
-use crate::config::{manifest, manifest_entry, models_dir, MODEL_RELEASE_BASE};
-use anyhow::{anyhow, bail, Context, Result};
+use crate::config::{MODEL_RELEASE_BASE, manifest, manifest_entry, models_dir};
+use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -26,7 +26,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex(hasher.finalize().as_slice()))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         use std::fmt::Write as _;
@@ -63,12 +63,9 @@ pub fn all_models_ready() -> bool {
 
 /// Гарантирует наличие модели в кэше: скачивает с прогрессом, проверяет sha256.
 /// `on_progress(downloaded_bytes, total_bytes)`.
-pub fn ensure_model(
-    file: &str,
-    on_progress: &mut dyn FnMut(u64, Option<u64>),
-) -> Result<PathBuf> {
-    let entry = manifest_entry(file)
-        .ok_or_else(|| anyhow!("модель {file} не описана в манифесте"))?;
+pub fn ensure_model(file: &str, on_progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<PathBuf> {
+    let entry =
+        manifest_entry(file).ok_or_else(|| anyhow!("модель {file} не описана в манифесте"))?;
     if !entry_ready(entry) {
         bail!(
             "манифест моделей не заполнен для {file}: пересоберите приложение после публикации моделей"
@@ -78,7 +75,9 @@ pub fn ensure_model(
     let marker = marker_path(&dst);
 
     if dst.exists() {
-        let size_ok = fs::metadata(&dst).map(|m| m.len() == entry.size).unwrap_or(false);
+        let size_ok = fs::metadata(&dst)
+            .map(|m| m.len() == entry.size)
+            .unwrap_or(false);
         if size_ok {
             // Быстрый путь: файл уже проверялся, ожидаемый sha256 записан рядом.
             let marker_ok = fs::read_to_string(&marker)
@@ -87,7 +86,10 @@ pub fn ensure_model(
             if marker_ok {
                 return Ok(dst);
             }
-            if sha256_file(&dst).map(|h| h == entry.sha256).unwrap_or(false) {
+            if sha256_file(&dst)
+                .map(|h| h == entry.sha256)
+                .unwrap_or(false)
+            {
                 let _ = fs::write(&marker, &entry.sha256);
                 return Ok(dst);
             }
@@ -167,7 +169,9 @@ pub fn ensure_all_models(
         if crate::config::is_lazy_model(entry) && !include_lazy {
             continue;
         }
-        ensure_model(&entry.file, &mut |done, total| on_progress(&entry.file, done, total))?;
+        ensure_model(&entry.file, &mut |done, total| {
+            on_progress(&entry.file, done, total)
+        })?;
     }
     Ok(())
 }

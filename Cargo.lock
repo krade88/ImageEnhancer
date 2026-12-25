@@ -1237,7 +1237,7 @@ dependencies = [
 
 [[package]]
 name = "image_enhancer"
-version = "0.5.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1258,6 +1258,7 @@ dependencies = [
  "toml",
  "ureq",
  "walkdir",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 
